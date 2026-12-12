@@ -58,7 +58,18 @@ READ_ONLY = {"du", "fd", "cat", "head", "tail", "less", "more", "ls", "dir", "gr
              "cmp", "sha256sum", "sha1sum", "md5sum", "jq", "tree", "test", "[", "echo", "printf", "realpath", "readlink",
              "basename", "dirname", "pwd", "true", "false"}
 AGENT_HEADS = READ_ONLY | {"git", "gh", "mkdir", "cd"}
-PY_MODULES = {"pytest", "unittest", "json.tool", "venv", "doctest", "py_compile", "compileall"}
+PY_MODULES = {"pytest", "unittest", "json.tool", "venv", "doctest", "py_compile", "compileall", "pip"}
+# programs that take a program's name as a word without running it (which git, brew install gh)
+LOOKUP = {"which", "where", "whereis", "type", "man", "pgrep", "brew", "winget", "choco", "scoop", "apt", "apt-get", "dnf",
+          "yum", "pacman", "port"}
+# git commands that are no alias: an unknown name in a repo without marker is screened for secrets first (an alias of add)
+GIT_OTHER = {"submodule", "bisect", "notes", "gc", "archive", "bundle", "format-patch", "am", "request-pull", "send-email",
+             "filter-branch", "replace", "sparse-checkout", "maintenance", "rerere", "gui", "citool", "instaweb", "mergetool",
+             "difftool", "p4", "svn", "repack", "prune-packed", "update-index", "hash-object", "commit-tree", "mktree",
+             "update-ref", "read-tree", "write-tree", "fast-import", "credential"}
+WEB_WRITE = {"-X", "--request", "--method", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F",
+             "--form", "-T", "--upload-file", "-K", "--config", "--post-data", "--post-file", "--body-data", "--body-file",
+             "-Method", "-Body", "-InFile"}
 # words that let a program start another program, reach the network or GitHub, or decode hidden text; a data script has none
 SCRIPT_WORDS = ("gh", "git", "merge", "push", "subprocess", "system", "popen", "exec", "spawn", "child_process", "shell",
                 "eval", "b64", "base64", "codecs", "urllib", "request", "http", "socket", "github", "__import__",
@@ -66,6 +77,8 @@ SCRIPT_WORDS = ("gh", "git", "merge", "push", "subprocess", "system", "popen", "
 SAFE_GIT = {"add", "blame", "branch", "checkout", "cherry-pick", "clean", "clone", "commit", "describe", "diff", "fetch", "grep",
             "help", "init", "log", "ls-files", "ls-remote", "merge", "merge-base", "mv", "pull", "rebase", "reflog", "remote",
             "reset", "restore", "revert", "rev-list", "rev-parse", "rm", "shortlog", "show", "stage", "stash", "status",
+            "ls-tree", "for-each-ref", "cherry", "count-objects", "var", "name-rev", "whatchanged", "range-diff", "apply",
+            "verify-commit", "verify-tag", "fsck",
             "switch", "tag", "version", "worktree", "config", "check-ignore", "cat-file", "diff-tree", "symbolic-ref",
             "show-ref", "lfs", "push"}
 GIT_RUNS = ("--upload-pack", "--receive-pack", "--exec", "--config", "--template", "--ext-diff", "--extcmd", "--tool")
@@ -298,6 +311,7 @@ def nul_list(out):
 class Guard:
     def __init__(self, home=None, agent=False):
         self.home, self.agent, self.lang, self.roots, self.seen_strict = home, agent, "vi", {}, False
+        self.chdir = None
 
     def say(self, key, *args):
         m = MSG[self.lang][key]
@@ -363,7 +377,7 @@ class Guard:
     def strict(self, cwd):
         """(b) applies: the it-support agent anywhere, everyone else where the session's repo or the repo a command moved to
         carries the IT marker. A `cd` the hook follows may fail or run in a subshell, so it can only add checks, never drop one."""
-        return self.agent or itlib.marked(self.root(self.home)) or itlib.marked(self.root(cwd))
+        return self.agent or cwd is None or itlib.marked(self.root(self.home)) or itlib.marked(self.root(cwd))
 
     def places(self, cwd):
         """Where a git command may really run: the folder the hook followed it to, and the session's folder."""
@@ -484,9 +498,14 @@ class Guard:
         for w in words[:i] if strict else []:
             if self.writes_git_dir(w.text.split("=", 1)[1], cwd, scratch_ok=False):
                 self.block("git_dir", w.text)
+        self.chdir, shell_cwd = None, cwd
         argv = self.unwrap(words[i:])
         if not argv:
             return cwd
+        for d in self.chdir or []:
+            cwd = None if d is None or not cwd and not os.path.isabs(os.path.expanduser(d)) else \
+                os.path.normpath(os.path.join(cwd or "", os.path.expanduser(d)))
+            strict = strict or self.strict(cwd)
         head = argv[0]
         if head.dynamic or any(c in head.text for c in "*?["):
             raise Unclear(head.text)
@@ -509,32 +528,51 @@ class Guard:
                 for t in {w.text, w.text.split("=", 1)[-1]}:
                     if self.writes_git_dir(t, cwd, scratch_ok=name == "mkdir"):
                         self.block("git_dir", w.text)
-        if name in ("cd", "set-location", "sl", "chdir"):
+        if name in ("cd", "set-location", "sl", "chdir", "pushd"):
+            while len(argv) > 2 and argv[1].text in ("-P", "-L", "-e", "-@", "-n"):
+                argv = argv[:1] + argv[2:]
             if len(argv) == 1:
                 return os.path.expanduser("~")
             if argv[1].dynamic or len(argv) > 2 or argv[1].text == "-":
                 return None
             t = os.path.expanduser(argv[1].text)
             return os.path.normpath(t if os.path.isabs(t) else os.path.join(cwd, t)) if cwd else None
-        if name in ("pushd", "popd"):
+        if name == "popd":
             return None
+        if name in ("source", ".") and len(argv) == 2 and not argv[1].dynamic and \
+                re.search(r"(^|[/\\])(bin|Scripts)[/\\]activate(\.[a-z]+)?$", argv[1].text):
+            return shell_cwd  # a Python virtual environment
         if name in NEVER:
             raise Unclear(name)
-        known = {"git", "gh", "find", "xargs", "mkdir"} | WEB | SHELLS | INTERPRETERS | READ_ONLY
+        if name == "fd":
+            for j, w in enumerate(argv):
+                if w.text in ("-x", "-X", "--exec", "--exec-batch") or w.text.startswith(("--exec=", "--exec-batch=")):
+                    raise Unclear("fd " + w.text)
+        if name == "rg" and any(w.text == "--pre" or w.text.startswith("--pre=") for w in argv):
+            raise Unclear("rg --pre")
+        known = {"git", "gh", "find", "xargs", "mkdir"} | WEB | SHELLS | INTERPRETERS | READ_ONLY | LOOKUP
         if name not in known and not re.match(r"^(python|pypy)[0-9.]*$", name):
-            for w in argv[1:]:  # setsid git push, flock l gh pr merge, uv run git ...: a program this file cannot read runs it
+            # only git, gh and the programs this file reads may run git: a program it cannot read whose name or any word names
+            # git/gh/curl/wget (setsid git push, npx -c 'git push', git-push, tmux new 'gh pr merge') is unclear
+            for w in [head] + argv[1:]:
                 n = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", os.path.basename(w.text.replace("\\", "/")).casefold())
-                if n in ({"git", "gh"} | WEB | SHELLS | INTERPRETERS | NEVER | WRAPPERS) - {"."} or w.dynamic and n.startswith("$"):
+                runs = n in ({"git", "gh"} | WEB | SHELLS | INTERPRETERS | NEVER | WRAPPERS) - {"."} or \
+                    n.startswith("git-") and n[4:] in SAFE_GIT | GIT_OTHER | {"receive-pack", "upload-pack", "shell"}
+                if runs or re.search(r"\s", w.text) and mentions(w.text) or w.dynamic and n.startswith("$"):
                     raise Unclear("%s %s" % (name, w.text))
         if name == "git":
-            return self.git(argv[1:], cwd)
+            after = self.git(argv[1:], cwd)
+            return shell_cwd if self.chdir else after
         if name == "gh":
             if strict:
                 self.gh(argv[1:], cwd)
             return cwd
         if name in WEB:
-            if strict and any(w.dynamic or "github" in w.text.casefold() or w.text.startswith("@") or
-                              w.text in ("-K", "--config") for w in argv[1:]):
+            words_ = [w.text for w in argv[1:]]
+            hidden = any(w.dynamic or w.text.startswith("@") or w.text in ("-K", "--config") or w.text.startswith("--config=")
+                         for w in argv[1:])  # the target or the request is in a file or a variable
+            sends = any(w.text.split("=", 1)[0] in WEB_WRITE or re.match(r"^-[a-zA-Z]*[XdFTK]", w.text) for w in argv[1:])
+            if strict and (hidden or sends and any("github" in t.casefold() for t in words_)):  # a GitHub download passes
                 self.block("github_write", name)
             return cwd
         if name in SHELLS:
@@ -588,9 +626,14 @@ class Guard:
             rest = argv[1:]
             if n == "env":
                 while rest and (rest[0].text.startswith("-") or "=" in rest[0].text):
-                    if rest[0].text in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") or \
-                            rest[0].text.startswith(("-S", "--split-string")):
-                        raise Unclear("env " + rest[0].text)
+                    t = rest[0].text
+                    if t in ("-C", "--chdir") or t.startswith("--chdir="):  # the command runs elsewhere
+                        d = t.split("=", 1)[1] if "=" in t else (rest[1].text if len(rest) > 1 and not rest[1].dynamic else None)
+                        self.chdir = (self.chdir or []) + [d]
+                        rest = rest[1:] if "=" in t else rest[2:]
+                        continue
+                    if t in ("-u", "--unset", "-S", "--split-string") or t.startswith(("-S", "--split-string", "-C")):
+                        raise Unclear("env " + t)
                     rest = rest[1:]
             elif n == "timeout":
                 while rest and rest[0].text.startswith("-"):
@@ -724,7 +767,7 @@ class Guard:
             raise Unclear("git " + sub.text)
         s = sub.text.casefold()
         if s not in SAFE_GIT:
-            if not self.strict(cwd):
+            if not self.strict(cwd) and s not in GIT_OTHER:
                 for place in self.places(cwd):
                     if self.root(place):
                         self.screen_wide(self.root(place), False)
@@ -1068,8 +1111,14 @@ def split(cmd):
                     i = k
                     continue
             pending_redirect = True
-        elif c in "{}" and w is not None:
-            raise Unclear("ngoặc nhọn trong chữ")
+        elif c == "{" and (w is not None or i + 1 < n and cmd[i + 1] not in " \t\n;&|()"):
+            j = i + 1
+            while j < n and cmd[j] not in "{} \t\n;&|()<>'\"`\\$":
+                j += 1
+            if j >= n or cmd[j] != "}" or "," in cmd[i:j] or ".." in cmd[i:j]:
+                raise Unclear("ngoặc nhọn trong chữ")
+            cur().text += cmd[i:j + 1]  # {} @{u} HEAD@{1}: bash keeps these as they are
+            i = j + 1
         else:
             cur().text += c
             i += 1

@@ -858,6 +858,65 @@ class RoundTwo(HookCase):
         self.allowed("git push origin feat:fix/main")
 
 
+class RoundThree(HookCase):
+    """Round-3 review findings, each red at f8ed490 and green after the fix."""
+
+    def setUp(self):
+        super().setUp()
+        support.git(self.repo, "switch", "-q", "-c", "feat")
+
+    def test_n1_git_s_own_programs_are_read_as_git(self):
+        for cmd in ("/usr/lib/git-core/git-push origin feat:main", "git-push origin feat:main",
+                    "/usr/lib/git-core/git-merge feat"):
+            self.blocked(cmd, says="lệnh không rõ ràng")
+        os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
+        self.write(".env", "X=1\n")
+        self.blocked("/usr/lib/git-core/git-add .env", says=".env")
+
+    def test_n2_a_command_string_naming_git_is_unclear(self):
+        for cmd in ("npx -c 'git push origin feat:main'", "tmux new -d 'git push origin feat:main'",
+                    "concurrently \"git push origin feat:main\"", "nodemon --exec \"git push origin main\""):
+            self.blocked(cmd, says="lệnh không rõ ràng")
+        os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
+        self.write(".env", "X=1\n")
+        self.blocked("npx -c 'git add .env && git commit -m x'", says=".env")
+
+    def test_n3_a_folder_change_into_a_marked_repo_is_followed(self):
+        away = os.path.join(self.tmp, "away")
+        os.makedirs(away)
+        for cmd in ("pushd %s && git push origin feat:main" % self.repo, "cd -P %s && git push origin feat:main" % self.repo,
+                    "env -C %s git push origin feat:main" % self.repo, "env --chdir=%s git push origin feat:main" % self.repo,
+                    "cd $D && git push origin feat:main"):
+            self.blocked(cmd, cwd=away)
+        self.blocked("cd $D && git push origin feat", cwd=away, says="thư mục không rõ")  # an unknown folder is not guessed
+        self.allowed("cd %s && git push origin feat" % self.repo, cwd=away)
+
+    def test_n4_programs_that_run_commands_from_their_options(self):
+        for cmd in ("fd -x git push origin feat:main", "fd --exec git status", "rg --pre ./x.sh TODO && git status"):
+            self.blocked(cmd, says="lệnh không rõ ràng")
+        self.blocked("fd -x git push origin feat:main", agent="it-support")
+
+    def test_d2_literal_braces_are_read(self):
+        for cmd in ("git log @{u}..HEAD", "git stash show -p stash@{0}", "git reset --hard HEAD@{1}",
+                    "git ls-files | xargs -I{} wc -l {}", "find . -not -path './.git/*' -exec grep -l TODO {} \\; && git status"):
+            self.allowed(cmd)
+        self.blocked("git add {a,b}.md", says="lệnh không rõ ràng")
+
+    def test_d3_d4_d5_d6_ordinary_work_passes(self):
+        for cmd in ("git ls-tree HEAD", "git for-each-ref", "git cherry -v", "git apply fix.patch", "which git",
+                    "where.exe git", "brew install gh", "pgrep -l git", "source .venv/bin/activate && git status",
+                    ". venv/Scripts/activate && git status", "python3 -m pip install -r requirements.txt && git add requirements.txt",
+                    "curl -sL https://github.com/x/y/archive/v1.tar.gz -o a.tgz && git status",
+                    "curl -sL https://raw.githubusercontent.com/x/y/main/a.txt -o a.txt", "npm run git-hooks && git status"):
+            self.allowed(cmd)
+        for cmd in ("source ./deploy.sh && git status", "curl -X POST https://api.github.com/repos/x/y/issues",
+                    "curl -d @body.json https://api.github.com/x", "wget --post-data=x https://github.com/x"):
+            self.blocked(cmd)
+        os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
+        self.write(".env", "X=1\n")
+        self.allowed("git ls-tree HEAD")
+
+
 class DryRunFixture(unittest.TestCase):
     def test_the_real_dry_run_output_is_read(self):
         out = support.fixture("git", "add-dry-run.txt")

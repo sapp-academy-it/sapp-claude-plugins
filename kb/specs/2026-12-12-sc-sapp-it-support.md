@@ -97,7 +97,8 @@ Hook PreToolUse (một hook, matcher `Bash`):
    chữ trông như token thì bị chặn (vòng review 1). Vòng 2 (lớp lỗi lặp lại: bộ đọc hiểu sai lệnh nào chạy ở đâu) đổi sang danh sách
    cho phép: chỉ `git`/`gh` và các lệnh bọc hook đọc được mới chạy git; chương trình lạ đứng trước một từ git/gh/shell là lệnh không
    rõ; `cd` không bao giờ bớt kiểm (xét cả thư mục phiên và thư mục sau `cd`); `{ }` tách lệnh; đối số của chính `git` vào `.git` bị
-   chặn. → AC4
+   chặn. Vòng 3: chương trình lạ có tên `git-<lệnh>` hay một chữ lệnh chứa git/gh (`npx -c 'git …'`) là không rõ; thư mục không biết
+   chắc (`cd $D`) tính là có dấu; `pushd`, `cd -P`, `env -C` được theo; `fd -x`, `rg --pre` là không rõ; `{}`/`@{u}` đọc được. → AC4
 11. Khi gốc git của thư mục làm việc không có dấu, thì phần (b) không chạy: `git push origin main`, `git push --force`,
     `gh pr merge 1`, `gh api -X POST …` đều đi qua hook (chỉ (a) được xét). → AC5, AC6
 12. Khi gốc git có dấu, thì hook chặn đúng như guard nhập (tiêu chí 11–15 của spec nhập): merge PR chạm vùng nguy hiểm chưa có login IT
