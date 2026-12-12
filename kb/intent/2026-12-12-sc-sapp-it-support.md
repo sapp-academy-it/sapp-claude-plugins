@@ -1,5 +1,6 @@
 ---
 issue: 16
+spec: kb/specs/2026-12-12-sc-sapp-it-support.md
 description: "sapp-it-support: plugin chung mọi nhân viên SAPP được cài sẵn: Claude lo hết Git/GitHub bằng lời thường, luật an toàn và đóng góp tối thiểu, chặn nhẹ secret và (trong repo đã cài) merge nguy hiểm"
 type: story
 focus: P1
