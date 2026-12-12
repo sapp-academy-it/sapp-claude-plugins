@@ -73,7 +73,9 @@ Giới hạn:
 - Phần chặn merge và đẩy theo dấu `.vibemaestro/it-support.json` trong thư mục đang làm: xoá dấu, chuyển sang nhánh không có dấu, hay đẩy từ một bản clone khác không có dấu thì phần này không chạy.
 - Trong repo IT đã cài, một lệnh có nhắc git mà nối với script Python có chữ như `token`, `http`, `request` bị coi là không rõ: chạy script riêng, không nối với lệnh git.
 - Trên Windows, hook xét tool Bash (chạy qua Git Bash), không xét tool PowerShell riêng.
-- Trong repo IT đã cài, lệnh lưu viết kiểu `git commit -m "$(…)"` (hay `gh pr create --body "$(…)"`) bị coi là không rõ: nói "nhờ it-support lưu việc". Một chương trình lạ chạy git hộ (`npx -c 'git …'`, `setsid git …`) hay một thư mục hook không biết chắc (`cd $D`) cũng bị coi là không rõ.
+- Trong repo IT đã cài, lệnh lưu viết kiểu `git commit -m "$(…)"` (hay `gh pr create --body "$(…)"`) bị coi là không rõ: nói "nhờ it-support lưu việc". Một chương trình lạ chạy git hộ (`npx -c 'git …'`, `setsid git …`, `fd -x git …`, `less +'!git …'`) cũng bị coi là không rõ. Một thư mục hook không biết chắc (`cd $D`) giữ trạng thái của thư mục trước đó.
+- Lệnh không có chữ git, gh, curl hay wget đi qua bộ lọc đầu (`$G push origin main`, `rg --pre ./x.sh foo`), và `http PUT …` của httpie tới GitHub không bị chặn: hook riêng của repo và review trên GitHub là lưới sau.
+- `git merge main` (hay `origin/main`) trên nhánh làm việc được phép: nó chỉ đổi nhánh làm việc trên máy, không đụng nhánh chính.
 - `gh … -R <repo>` gọi từ một thư mục khác không được xét như repo đó.
 - Phần chặn lưu secret xét file trên máy; nội dung đến từ commit hay bản vá khác (`git am`, `cherry-pick`, `merge`) không được quét.
 

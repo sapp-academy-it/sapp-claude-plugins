@@ -885,11 +885,11 @@ class RoundThree(HookCase):
         away = os.path.join(self.tmp, "away")
         os.makedirs(away)
         for cmd in ("pushd %s && git push origin feat:main" % self.repo, "cd -P %s && git push origin feat:main" % self.repo,
-                    "env -C %s git push origin feat:main" % self.repo, "env --chdir=%s git push origin feat:main" % self.repo,
-                    "cd $D && git push origin feat:main"):
+                    "env -C %s git push origin feat:main" % self.repo, "env --chdir=%s git push origin feat:main" % self.repo):
             self.blocked(cmd, cwd=away)
-        self.blocked("cd $D && git push origin feat", cwd=away, says="thư mục không rõ")  # an unknown folder is not guessed
         self.allowed("cd %s && git push origin feat" % self.repo, cwd=away)
+        self.blocked("cd $D && git push origin feat:main")  # the last known folder (the session's) is marked
+        self.allowed("cd $D && git push origin feat:main", cwd=away)  # layer 1: an unknown folder keeps the last marking
 
     def test_n4_programs_that_run_commands_from_their_options(self):
         for cmd in ("fd -x git push origin feat:main", "fd --exec git status", "rg --pre ./x.sh TODO && git status"):
@@ -915,6 +915,50 @@ class RoundThree(HookCase):
         os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
         self.write(".env", "X=1\n")
         self.allowed("git ls-tree HEAD")
+
+
+class FixCheck(HookCase):
+    """Coordinator fix-check of 58f2a47: each case red there, green after."""
+    UNKNOWN_CD = ("cd $D && python3 gh_report.py", "cd $D && python3 git_helper.py", "cd $D && python3 -c \"print('git')\"",
+                  "cd $D && node scripts/git-info.js", "cd $D && ruby git_stats.rb", "cd $D && perl -e 'print \"git\"'",
+                  "cd $D && npx some-tool --message \"run git later\"",
+                  "cd $D && curl -d '{\"a\":1}' https://api.github.com/x", "cd $D && git push origin feat")
+
+    def places(self):
+        away = os.path.join(self.tmp, "away")
+        os.makedirs(away, exist_ok=True)
+        os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
+        return (away, self.repo)
+
+    def test_a_an_unknown_folder_keeps_the_last_marking_in_layer_1(self):
+        for cwd in self.places():
+            for cmd in self.UNKNOWN_CD:
+                self.allowed(cmd, cwd=cwd)
+
+    def test_a_layer_2_mode_counts_an_unknown_folder_as_marked(self):
+        from unittest import mock
+        with mock.patch.object(hook, "STRICT_UNKNOWN_DIR", True):
+            for cwd in self.places():
+                for cmd in self.UNKNOWN_CD:
+                    self.blocked(cmd, cwd=cwd)
+
+    def test_b_any_git_program_and_executor_options_are_unclear(self):
+        for cmd in ("/usr/lib/git-core/git-send-pack x main", "git-send-pack x main", "/usr/lib/git-core/git-http-push x main",
+                    "git-remote-ext x y", "setsid git-send-pack x main", "setsid /opt/git/bin/git-anything x",
+                    "fd -xgit push origin main", "fd -Hx git push origin main", "fd -HXgit push origin main",
+                    "fd -x'git push origin main'", "fd -x=git push", "env -C %s fd -xgit push" % self.repo,
+                    "fd --exec-batch git push", "rg --pre=./x.sh foo && git status",
+                    "less +'!git push origin main' f", "man -P 'git push origin main' ls", "more +'!gh pr merge 5' f",
+                    "PAGER='git push origin main' man ls"):
+            self.blocked(cmd, says="lệnh không rõ ràng")
+        for cmd in ("npm run git-hooks && git status", "less README.md && git status", "man git", "fd -e md && git status",
+                    "fd -H README && git status"):
+            self.allowed(cmd)
+
+    def test_c_a_local_merge_of_main_into_a_work_branch_passes(self):
+        support.git(self.repo, "switch", "-q", "-c", "feat")
+        self.allowed("git merge main")
+        self.allowed("git merge origin/main")
 
 
 class DryRunFixture(unittest.TestCase):

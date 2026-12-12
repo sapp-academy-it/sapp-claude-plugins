@@ -29,12 +29,17 @@ sys.path.insert(0, HERE)
 import itlib  # noqa: E402
 
 AGENTS = {"it-support", "sapp-it-support:it-support"}
+# Layer 1 (this plugin, every staff machine): a folder change the hook cannot resolve (cd $D) keeps the marking of the last folder
+# it knew. The repo's own copy of this guard (layer 2, installed only inside a marked repo, fail-closed) sets it to True: an
+# unknown folder then counts as marked.
+STRICT_UNKNOWN_DIR = False
 FILE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SCRATCH = "sapp-it-support"  # the agent's scratch folder inside .git (git rev-parse --git-path sapp-it-support); git never reads it
 GH_TIMEOUT = 20
 
-# a command naming none of these words, as whole words after quotes and escapes are dropped, is not this hook's business
-MENTION = re.compile(r"(?<![a-z0-9])(?:git|gh|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)(?![a-z0-9])")
+# a command naming none of these words, as whole words (or glued to a short flag: fd -xgit) after quotes and escapes are dropped,
+# is not this hook's business
+MENTION = re.compile(r"(?<![a-z0-9])(?:-[a-z]*)?(?:git|gh|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)(?![a-z0-9])")
 STAGES = re.compile(r"(?<![a-z0-9])(?:add|stage|commit)(?![a-z0-9])")
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox", "pwsh", "powershell", "cmd", "csh", "tcsh"}
 INTERPRETERS = {"python", "python3", "py", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "osascript", "rscript", "lua",
@@ -67,6 +72,9 @@ GIT_OTHER = {"submodule", "bisect", "notes", "gc", "archive", "bundle", "format-
              "filter-branch", "replace", "sparse-checkout", "maintenance", "rerere", "gui", "citool", "instaweb", "mergetool",
              "difftool", "p4", "svn", "repack", "prune-packed", "update-index", "hash-object", "commit-tree", "mktree",
              "update-ref", "read-tree", "write-tree", "fast-import", "credential"}
+GIT_PROGRAMS = {"receive-pack", "upload-pack", "upload-archive", "send-pack", "fetch-pack", "http-push", "http-fetch",
+                "http-backend", "daemon", "shell", "imap-send", "quiltimport", "cvsserver", "cvsimport", "archimport"}
+PAGERS = {"less", "more", "most", "pg", "man"}  # +cmd, -P and --pager make them run a command
 WEB_WRITE = {"-X", "--request", "--method", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F",
              "--form", "-T", "--upload-file", "-K", "--config", "--post-data", "--post-file", "--body-data", "--body-file",
              "-Method", "-Body", "-InFile"}
@@ -311,7 +319,7 @@ def nul_list(out):
 class Guard:
     def __init__(self, home=None, agent=False):
         self.home, self.agent, self.lang, self.roots, self.seen_strict = home, agent, "vi", {}, False
-        self.chdir = None
+        self.chdir, self.last = None, None
 
     def say(self, key, *args):
         m = MSG[self.lang][key]
@@ -377,11 +385,14 @@ class Guard:
     def strict(self, cwd):
         """(b) applies: the it-support agent anywhere, everyone else where the session's repo or the repo a command moved to
         carries the IT marker. A `cd` the hook follows may fail or run in a subshell, so it can only add checks, never drop one."""
-        return self.agent or cwd is None or itlib.marked(self.root(self.home)) or itlib.marked(self.root(cwd))
+        if cwd is None:  # a folder the hook could not follow
+            return self.agent or STRICT_UNKNOWN_DIR or itlib.marked(self.root(self.home)) or \
+                itlib.marked(self.root(self.last or self.home))
+        return self.agent or itlib.marked(self.root(self.home)) or itlib.marked(self.root(cwd))
 
     def places(self, cwd):
         """Where a git command may really run: the folder the hook followed it to, and the session's folder."""
-        return [c for c in dict.fromkeys([cwd, self.home]) if c]
+        return [c for c in dict.fromkeys([cwd if cwd else self.last, self.home]) if c]
 
     def cfg(self, cwd):
         return itlib.config(self.root(cwd))
@@ -476,6 +487,8 @@ class Guard:
             cwd = self.segment(words, redirects, cwd, depth)
 
     def segment(self, words, redirects, cwd, depth):
+        if cwd:
+            self.last = cwd
         strict = self.strict(cwd)
         self.seen_strict = self.seen_strict or strict
         if strict and any(r.dynamic for r in redirects):
@@ -544,20 +557,28 @@ class Guard:
             return shell_cwd  # a Python virtual environment
         if name in NEVER:
             raise Unclear(name)
-        if name == "fd":
-            for j, w in enumerate(argv):
-                if w.text in ("-x", "-X", "--exec", "--exec-batch") or w.text.startswith(("--exec=", "--exec-batch=")):
+        if name == "fd":  # -x/-X run a command, also inside a bundle or glued to its value (-Hx, -xgit)
+            for w in argv[1:]:
+                if w.text.startswith("--exec") or re.match(r"^-[^-]*[xX]", w.text):
                     raise Unclear("fd " + w.text)
-        if name == "rg" and any(w.text == "--pre" or w.text.startswith("--pre=") for w in argv):
+        if name == "rg" and any(w.text.startswith("--pre") for w in argv):
             raise Unclear("rg --pre")
+        if name in PAGERS and any(w.text.startswith(("+", "-P", "--pager")) for w in argv[1:]):
+            raise Unclear(name + " " + next(w.text for w in argv[1:] if w.text.startswith(("+", "-P", "--pager"))))
+        for w in words[:i] if strict else []:  # PAGER='git push' less f: a command kept in a variable
+            if re.search(r"\s", w.text) and mentions(w.text.split("=", 1)[1]):
+                raise Unclear(w.text.split("=", 1)[0])
         known = {"git", "gh", "find", "xargs", "mkdir"} | WEB | SHELLS | INTERPRETERS | READ_ONLY | LOOKUP
         if name not in known and not re.match(r"^(python|pypy)[0-9.]*$", name):
             # only git, gh and the programs this file reads may run git: a program it cannot read whose name or any word names
             # git/gh/curl/wget (setsid git push, npx -c 'git push', git-push, tmux new 'gh pr merge') is unclear
             for w in [head] + argv[1:]:
                 n = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", os.path.basename(w.text.replace("\\", "/")).casefold())
+                # any git-<name> program as the command; as a word, a path to one or a git program's own name
                 runs = n in ({"git", "gh"} | WEB | SHELLS | INTERPRETERS | NEVER | WRAPPERS) - {"."} or \
-                    n.startswith("git-") and n[4:] in SAFE_GIT | GIT_OTHER | {"receive-pack", "upload-pack", "shell"}
+                    n.startswith("git-") and (w is head or "/" in w.text.replace("\\", "/") or
+                                              n[4:] in SAFE_GIT | GIT_OTHER | GIT_PROGRAMS or
+                                              n[4:].startswith(("remote-", "credential-")))
                 if runs or re.search(r"\s", w.text) and mentions(w.text) or w.dynamic and n.startswith("$"):
                     raise Unclear("%s %s" % (name, w.text))
         if name == "git":

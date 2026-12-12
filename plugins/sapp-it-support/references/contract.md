@@ -56,7 +56,12 @@ cũng tính. `merge.deny_globs` không đọc được thì không quyết đư�
 | `git config` ghi | chỉ `user.name`, `user.email`, `core.autocrlf`, `core.longpaths`, `core.quotepath`, `init.defaultBranch`, `pull.rebase`, `push.autoSetupRemote` | theo bộ cài của IT |
 | Ghi vào thư mục `.git` (lệnh shell, Edit/Write) | chặn, trừ thư mục tạm `.git/sapp-it-support/` của agent | có |
 | Chặn sửa `.claude/`, `.vibemaestro/`, tool MCP | không | có |
+| Thư mục hook không theo được (`cd $D`) | giữ trạng thái thư mục trước đó | tính là có dấu (bản lớp 2 đặt `STRICT_UNKNOWN_DIR = True` trong `scripts/hook.py`) |
 | Khi chính nó lỗi (không Python, hết giờ, crash) | cho qua | chặn |
 
 Agent `it-support` làm mọi việc ghi Git/GitHub bằng lệnh `git`/`gh` viết thẳng; script trợ giúp của nó (`scripts/helper.py`) chỉ đọc
 file agent đã ghi và không bao giờ chạy git, gh hay mở mạng. Lớp 2 không tin script nào, nên hai bên không dựa vào script để ghi.
+
+Giới hạn của lớp 1 (lưới sau là lớp 2 và review trên GitHub): lệnh không có chữ git, gh, curl, wget hay lệnh web đi qua bộ lọc đầu
+(`$G push origin main`, `rg --pre ./x.sh foo`); `http PUT …` của httpie không bị xét là ghi lên GitHub. `git merge main` trên nhánh
+làm việc được phép: nó không đụng nhánh chính.
