@@ -1,0 +1,52 @@
+# Installed by repo-bootstrap. On every push to the main branch: a change to a path that needs IT review which came in without an
+# IT approval (a direct push, or a PR merged with no IT reviewer's APPROVED review on its last commit) opens an issue labelled
+# can-it-duyet that names IT. On GitHub Free nothing blocks the web Merge button, so this reports after the fact.
+# Trust: the checker, its config and the path list are fetched from the commit BEFORE the push, never from the pushed commit, and
+# no code of the repo is checked out or run. A push that changes this workflow file itself runs the pushed copy (GitHub reads the
+# workflow from the pushed commit): that change is in .github/**, a path that needs IT review.
+name: it-review-flag
+
+on:
+  push:
+    branches: [@@DEFAULT_BRANCH@@]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: it-review-flag
+  cancel-in-progress: false
+
+jobs:
+  flag:
+    runs-on: @@RUNNER@@
+    timeout-minutes: 10
+    steps:
+      - name: check the push for unapproved changes to IT-review paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/it"
+          mkdir -p "$dir/.claude/it-support" "$dir/.vibemaestro"
+          ref="$BEFORE"
+          # the first push that installs the checker has none before it: use the pushed copy that one time
+          if [ "$ref" = 0000000000000000000000000000000000000000 ] || \
+             ! gh api "repos/$REPO/contents/.claude/it-support/flag_push.py?ref=$ref" --silent 2>/dev/null; then
+            echo "::warning::no checker in the commit before the push; using the pushed copy"
+            ref="$AFTER"
+          fi
+          for f in itlib.py flag_push.py config.json; do
+            gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/.claude/it-support/$f?ref=$ref" \
+              > "$dir/.claude/it-support/$f"
+          done
+          gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/.vibemaestro/sdlc.json?ref=$ref" \
+            > "$dir/.vibemaestro/sdlc.json" 2>/dev/null || rm -f "$dir/.vibemaestro/sdlc.json"
+          base="$BEFORE"
+          [ "$base" != 0000000000000000000000000000000000000000 ] || base="$AFTER~1"
+          python3 -I -B "$dir/.claude/it-support/flag_push.py" "$REPO" "$base" "$AFTER"

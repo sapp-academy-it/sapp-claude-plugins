@@ -1,0 +1,64 @@
+{
+ "author": {
+  "is_bot": true,
+  "login": "staff-an"
+ },
+ "baseRefName": "main",
+ "changedFiles": 57,
+ "files": [
+  {
+   "path": "kb/intent/2026-11-23-sc-weekly-report-core.md",
+   "additions": 36,
+   "deletions": 0,
+   "changeType": "ADDED"
+  },
+  {
+   "path": "kb/plans/2026-11-23-weekly-report.md",
+   "additions": 45,
+   "deletions": 0,
+   "changeType": "ADDED"
+  },
+  {
+   "path": "kb/specs/2026-11-23-sc-weekly-report-core.md",
+   "additions": 113,
+   "deletions": 0,
+   "changeType": "ADDED"
+  },
+  {
+   "path": "reports/weekly/SKILL.md",
+   "additions": 179,
+   "deletions": 0,
+   "changeType": "ADDED"
+  },
+  {
+   "path": "reports/weekly/evals/neighbour/graders/handled.md",
+   "additions": 6,
+   "deletions": 0,
+   "changeType": "ADDED"
+  }
+ ],
+ "headRefOid": "668d54b01503d5ec9f78399b642f92507f676880",
+ "labels": [],
+ "mergeStateStatus": "UNKNOWN",
+ "mergeable": "UNKNOWN",
+ "number": 52,
+ "reviews": [
+  {
+   "id": "PRR_kwDOVjW1a88AAAABZ5s-eg",
+   "author": {
+    "login": "it-reviewer-1"
+   },
+   "authorAssociation": "CONTRIBUTOR",
+   "body": "",
+   "submittedAt": "2026-11-24T03:23:46Z",
+   "includesCreatedEdit": false,
+   "reactionGroups": [],
+   "state": "APPROVED",
+   "commit": {
+    "oid": "668d54b01503d5ec9f78399b642f92507f676880"
+   }
+  }
+ ],
+ "state": "MERGED",
+ "url": "https://github.com/hoasen-demo/sales-agents/pull/52"
+}

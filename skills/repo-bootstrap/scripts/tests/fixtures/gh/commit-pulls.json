@@ -1,0 +1,19 @@
+[
+ {
+  "number": 52,
+  "html_url": "https://github.com/hoasen-demo/sales-agents/pull/52",
+  "state": "closed",
+  "merged_at": "2026-11-24T03:29:27Z",
+  "user": {
+   "login": "staff-an",
+   "type": "Bot"
+  },
+  "head": {
+   "ref": "intent/2026-11-23-sc-weekly-report-core-2",
+   "sha": "668d54b01503d5ec9f78399b642f92507f676880"
+  },
+  "base": {
+   "ref": "main"
+  }
+ }
+]

@@ -1,0 +1,37 @@
+[
+ {
+  "bucket": "pass",
+  "name": "pr-body",
+  "state": "SUCCESS"
+ },
+ {
+  "bucket": "pass",
+  "name": "pr-sensitive",
+  "state": "SUCCESS"
+ },
+ {
+  "bucket": "pass",
+  "name": "commit-discipline",
+  "state": "SUCCESS"
+ },
+ {
+  "bucket": "skipping",
+  "name": "evidence",
+  "state": "SKIPPED"
+ },
+ {
+  "bucket": "skipping",
+  "name": "pr-title",
+  "state": "SKIPPED"
+ },
+ {
+  "bucket": "skipping",
+  "name": "rerun",
+  "state": "SKIPPED"
+ },
+ {
+  "bucket": "pass",
+  "name": "agent-review-check",
+  "state": "SUCCESS"
+ }
+]
