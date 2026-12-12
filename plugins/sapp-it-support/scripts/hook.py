@@ -52,7 +52,9 @@ KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", 
 FORCED = re.compile(r"(?<![a-z0-9])(?:add|stage)(?![a-z0-9])[^;&|\n]*(?:\s-[a-z]*f[a-z]*(?![a-z0-9])|--force|--pathspec-from-file)|"
                     r"update-index")
 BLOCK_EXIT = 3  # py.sh turns it into 2; Python itself exits 2 when it cannot start a script, which must not block
-READ_ONLY = {"cat", "head", "tail", "less", "more", "ls", "dir", "grep", "egrep", "fgrep", "rg", "wc", "file", "stat", "diff",
+EXCLUDES = {"-not", "!", "-path", "-name", "-iname", "-wholename", "-ipath", "-prune", "--exclude", "--exclude-dir", "-x", "-E",
+            "--ignore", "-I"}  # the next word is a pattern to skip, not a file to write
+READ_ONLY = {"du", "fd", "cat", "head", "tail", "less", "more", "ls", "dir", "grep", "egrep", "fgrep", "rg", "wc", "file", "stat", "diff",
              "cmp", "sha256sum", "sha1sum", "md5sum", "jq", "tree", "test", "[", "echo", "printf", "realpath", "readlink",
              "basename", "dirname", "pwd", "true", "false"}
 AGENT_HEADS = READ_ONLY | {"git", "gh", "mkdir", "cd"}
@@ -275,8 +277,8 @@ def git_config_file(p, cwd):
     full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
     for cand in (os.path.normpath(full), os.path.realpath(full)):
         parts = [unicodedata.normalize("NFC", x).rstrip(" .").casefold() for x in cand.replace("\\", "/").split("/")]
-        if parts[-1] in (".gitconfig", "gitconfig") or len(parts) > 1 and parts[-2] == "git" and parts[-1] in ("config",
-                                                                                                                  "attributes"):
+        if parts[-1] == ".gitconfig" or parts[-2:] == ["etc", "gitconfig"] or \
+                len(parts) > 2 and parts[-3] == ".config" and parts[-2] == "git" and parts[-1] in ("config", "attributes"):
             return True
     return False
 
@@ -344,7 +346,7 @@ class Guard:
         hits = git_dirs(p, cwd)
         if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or \
                 git_config_file(p, cwd) and self.strict(cwd):
-            self.lang = itlib.config(self.root(cwd) or hits[0][0])["language"]
+            self.lang = itlib.config(self.root(cwd) or (hits[0][0] if hits else None))["language"]
             self.block("git_dir", p)
 
     def root(self, cwd):
@@ -359,8 +361,13 @@ class Guard:
         return self.roots[cwd]
 
     def strict(self, cwd):
-        """(b) applies: the it-support agent anywhere, everyone else where the repo carries the IT marker."""
-        return self.agent or itlib.marked(self.root(cwd))
+        """(b) applies: the it-support agent anywhere, everyone else where the session's repo or the repo a command moved to
+        carries the IT marker. A `cd` the hook follows may fail or run in a subshell, so it can only add checks, never drop one."""
+        return self.agent or itlib.marked(self.root(self.home)) or itlib.marked(self.root(cwd))
+
+    def places(self, cwd):
+        """Where a git command may really run: the folder the hook followed it to, and the session's folder."""
+        return [c for c in dict.fromkeys([cwd, self.home]) if c]
 
     def cfg(self, cwd):
         return itlib.config(self.root(cwd))
@@ -368,6 +375,10 @@ class Guard:
     # ---------------------------------------------------------------- (a) secrets
 
     def stage(self, cwd, sub, args):
+        for place in self.places(cwd):
+            self.stage_at(place, sub, args)
+
+    def stage_at(self, cwd, sub, args):
         root = self.root(cwd)
         if not root:
             return
@@ -484,11 +495,17 @@ class Guard:
         if self.agent and name not in AGENT_HEADS and not self.launcher(name, argv, cwd) and \
                 not (name == "claude" and [w.text for w in argv[1:]] == ["--version"]):
             self.block("agent", " ".join(w.text for w in argv)[:120])
-        if strict and name not in READ_ONLY | {"git", "cd", "set-location", "sl", "chdir", "pushd", "popd"}:
-            here = git_dirs(cwd, cwd) if cwd else []
+        lister = name == "find" and not any(w.text in ("-delete", "-fprint", "-fprint0", "-fprintf", "-fls") for w in argv)
+        if strict and not lister and name not in READ_ONLY | {"cd", "set-location", "sl", "chdir", "pushd", "popd"}:
+            here = git_dirs(cwd, cwd) if cwd and name != "git" else []
             if here and not scratch(here):
                 self.block("git_dir", cwd)
+            prev = ""
             for w in words[:i] + argv[1:]:
+                skip = prev in EXCLUDES or w.text.startswith(("--exclude=", "--exclude-dir=", "--ignore="))
+                prev = w.text
+                if skip or name == "git" and w.text.startswith("-") and "=" not in w.text:
+                    continue
                 for t in {w.text, w.text.split("=", 1)[-1]}:
                     if self.writes_git_dir(t, cwd, scratch_ok=name == "mkdir"):
                         self.block("git_dir", w.text)
@@ -503,6 +520,12 @@ class Guard:
             return None
         if name in NEVER:
             raise Unclear(name)
+        known = {"git", "gh", "find", "xargs", "mkdir"} | WEB | SHELLS | INTERPRETERS | READ_ONLY
+        if name not in known and not re.match(r"^(python|pypy)[0-9.]*$", name):
+            for w in argv[1:]:  # setsid git push, flock l gh pr merge, uv run git ...: a program this file cannot read runs it
+                n = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", os.path.basename(w.text.replace("\\", "/")).casefold())
+                if n in ({"git", "gh"} | WEB | SHELLS | INTERPRETERS | NEVER | WRAPPERS) - {"."} or w.dynamic and n.startswith("$"):
+                    raise Unclear("%s %s" % (name, w.text))
         if name == "git":
             return self.git(argv[1:], cwd)
         if name == "gh":
@@ -701,6 +724,10 @@ class Guard:
             raise Unclear("git " + sub.text)
         s = sub.text.casefold()
         if s not in SAFE_GIT:
+            if not self.strict(cwd):
+                for place in self.places(cwd):
+                    if self.root(place):
+                        self.screen_wide(self.root(place), False)
             raise Unclear("git " + sub.text)
         for w in rest:
             tl = w.text.casefold()
@@ -768,10 +795,12 @@ class Guard:
         if len(pos) < 2:
             self.block("push_plain", ("git push " + " ".join(pos)).strip())
         remote, refspecs = pos[0], pos[1:]
-        prot = self.protected_branches(cwd)
-        if BRANCH.match(remote) and (self.git_out(cwd, ["config", "--get", "remote.%s.mirror" % remote]) or
-                                     self.git_out(cwd, ["config", "--get-all", "remote.%s.push" % remote])):
-            self.block("push_remote", remote)
+        prot = set()
+        for place in self.places(cwd):
+            prot |= self.protected_branches(place)
+            if BRANCH.match(remote) and (self.git_out(place, ["config", "--get", "remote.%s.mirror" % remote]) or
+                                         self.git_out(place, ["config", "--get-all", "remote.%s.push" % remote])):
+                self.block("push_remote", remote)
         for r in refspecs:
             if r.startswith("+") or "*" in r:
                 self.block("force", r)
@@ -780,14 +809,16 @@ class Guard:
                 self.block("force", r)
             if not sep:
                 dst = src
-            d = re.sub(r"^refs/heads/", "", dst, flags=re.I)
-            if d.casefold() in ("head", "@") or not BRANCH.match(d) or d.startswith(("refs/", "-")) or "//" in d or \
-                    d.endswith("/"):
+            d = re.sub(r"^(refs/)?heads/", "", dst, flags=re.I)  # git reads heads/main as refs/heads/main
+            if d.casefold() in ("head", "@") or not BRANCH.match(d) or d.casefold().startswith(("refs/", "tags/", "remotes/")) \
+                    or d.startswith("-") or "//" in d or d.endswith("/"):
                 self.block("push_plain", r)
-            if d.casefold() in prot or d.split("/")[-1].casefold() in prot:
+            if d.casefold() in prot:
                 self.block("push_main", dst)
 
     def git_out(self, cwd, args, ok_fail=False):
+        if not self.root(cwd):
+            return ""
         rc, out, err = run(["git", "-C", cwd] + args)
         if rc != 0 and not ok_fail and not (rc == 1 and args[0] == "config"):
             if args[0] == "symbolic-ref":
@@ -852,12 +883,12 @@ class Guard:
             raise Unclear("gh pr merge (thư mục không rõ)")
         if not head or not re.match(r"^[0-9a-f]{40}$", head.casefold()):
             self.block("head_missing")
-        facts = pr_facts(sel, repo, cwd=cwd or self.home)
+        facts = pr_facts(sel, repo, cwd=cwd if self.root(cwd) else self.home)
         if facts["head"].casefold() != head.casefold():
             self.block("head_moved", facts["number"], facts["head"][:7])
         if len(facts["files"]) != facts["changed"]:
             self.block("files", facts["number"], facts["changed"], len(facts["files"]))
-        root = self.root(cwd)
+        root = self.root(cwd) or self.root(self.home)
         cfg = itlib.config(root)
         hits = itlib.danger_of(facts["files"], itlib.deny_globs(root, cfg))
         if hits and self.agent:
@@ -925,13 +956,15 @@ def split(cmd):
     i, n = 0, len(cmd)
 
     def end_word():
-        nonlocal w, pending_redirect
+        nonlocal w, pending_redirect, words, redirects
         if w is not None:
             if pending_redirect:
                 redirects.append(w)
                 pending_redirect = False
-            elif w.text in ("{", "}") and not w.quoted_head:
-                pass
+            elif w.text in ("{", "}") and not w.quoted_head:  # a group: the command before it ends here (coproc NAME { ...)
+                if words or redirects:
+                    segs.append((words, redirects))
+                words, redirects = [], []
             elif w.text == "!" and not words:
                 pass
             else:

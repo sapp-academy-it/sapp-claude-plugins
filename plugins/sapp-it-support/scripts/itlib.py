@@ -25,7 +25,7 @@ MAX_FILE = 50 * 1024 * 1024
 SECRET_NAME = re.compile(r"(?i)(?:^|/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]*)?|[^/]*\.(?:pem|key|p12|pfx|kdbx|jks)|"
                          r"id_(?:rsa|dsa|ecdsa|ed25519)|credentials(?:\.json)?|service-account[^/]*\.json)$")
 SECRET_TEXT = re.compile(r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|(?<![A-Za-z0-9])sk-(?:ant-|proj-)?"
-                         r"[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+                         r"(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
                          r"AIza[0-9A-Za-z_-]{35}")
 SCAN_FILE = 2 * 1024 * 1024
 SCAN_TOTAL = 64 * 1024 * 1024

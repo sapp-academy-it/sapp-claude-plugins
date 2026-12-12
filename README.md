@@ -75,6 +75,7 @@ Giới hạn:
 - Trên Windows, hook xét tool Bash (chạy qua Git Bash), không xét tool PowerShell riêng.
 - Trong repo IT đã cài, lệnh lưu viết kiểu `git commit -m "$(…)"` bị coi là không rõ: nói "nhờ it-support lưu việc".
 - `gh … -R <repo>` gọi từ một thư mục khác không được xét như repo đó.
+- Phần chặn lưu secret xét file trên máy; nội dung đến từ commit hay bản vá khác (`git am`, `cherry-pick`, `merge`) không được quét.
 
 Hợp đồng giữa plugin và bộ cài của IT (file dấu, vùng cần IT duyệt): [`plugins/sapp-it-support/references/contract.md`](plugins/sapp-it-support/references/contract.md).
 
