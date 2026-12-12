@@ -71,6 +71,7 @@ class NoPrograms(HelperCase):
 
 class Info(HelperCase):
     def test_a_marked_repo(self):
+        self.write(".vibemaestro/it-support.json", json.dumps(dict(support.marker(), default_branch=None)))
         self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/trunk"),
                          "marked: yes\nlanguage: vi\nmain: trunk\nit_contact: nhóm chat \"IT hỗ trợ\"\n"
                          "it_reviewers: @it-reviewer-1 @hoasen-demo/it")

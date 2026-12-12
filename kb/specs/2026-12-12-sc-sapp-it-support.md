@@ -38,7 +38,8 @@ có nhắc Git, lỗi hạ tầng thì cho qua (fail-open), và cấu hình đ�
 
 Dấu: file `.vibemaestro/it-support.json` ở gốc git của repo, JSON
 `{"schema": 1, "it_reviewers": ["<login hay org/team>", …], "it_contact": "<chữ tự do>", "language": "vi"|"en",
-"extra_dangerous": ["<glob của kit>", …], "default_branch": "<tuỳ chọn>"}` (`default_branch` vắng: nhánh HEAD của remote). Vùng nguy hiểm = danh sách gốc ∪ `extra_dangerous` ∪ `merge.deny_globs` của
+"extra_dangerous": ["<glob của kit>", …], "default_branch": "<nhánh chính>"}`. `default_branch` bắt buộc với repo có dấu
+(quyết định của điều phối sau N1): vắng thì mọi lệnh đẩy bị chặn; repo không dấu (agent) đọc `origin/HEAD` chỉ để chặn thêm. Vùng nguy hiểm = danh sách gốc ∪ `extra_dangerous` ∪ `merge.deny_globs` của
 `.vibemaestro/sdlc.json`. Danh sách gốc, cú pháp glob, chuẩn hoá đường dẫn và so khớp không phân biệt hoa thường: đúng tiêu chí 9–10
 của spec nhập. Chỉ review APPROVED của một **login** trong `it_reviewers` mở khoá merge; mục `org/team` chỉ dùng để gọi tên (token của
 nhân viên không đọc chắc được thành viên team). Khoá lạ bị bỏ qua (lớp 2 có thể thêm khoá). Dấu hỏng (không phải JSON, sai kiểu,
@@ -90,15 +91,20 @@ Hook PreToolUse (một hook, matcher `Bash`):
    số in ra; với `commit`, file đã stage, cộng file đã theo dõi đang sửa khi có `-a`/`--all`/`-i`/`-o` hay đường dẫn. File bị xoá
    không tính. → AC4
 10. Khi lệnh nhắc `git` và `add`/`stage`/`commit` mà bộ đọc lệnh không đọc chính xác được (`$(…)`, heredoc, `eval`…), thì (a) xét tập
-   rộng: file đã stage, file đã theo dõi đang sửa, file mới không bị `.gitignore` bỏ qua; có file trông như secret hay quá lớn thì
-   chặn, không có thì cho qua. → AC4
+   rộng: file đã stage và file đã theo dõi đang sửa (xét cả cỡ), file mới không bị `.gitignore` bỏ qua, và cả file bị bỏ qua khi
+   lệnh có `add -f`/`--force`/`--pathspec-from-file`/`update-index` (chỉ xét secret, không xét cỡ); có thì chặn, không thì cho qua.
+   Từ khoá shell (`if`, `then`, `do`, `while`…) không che lệnh git; `xargs`/`find -exec` được đọc ở mọi repo; lệnh vừa lưu vừa chứa
+   chữ trông như token thì bị chặn (vòng review 1). → AC4
 11. Khi gốc git của thư mục làm việc không có dấu, thì phần (b) không chạy: `git push origin main`, `git push --force`,
     `gh pr merge 1`, `gh api -X POST …` đều đi qua hook (chỉ (a) được xét). → AC5, AC6
 12. Khi gốc git có dấu, thì hook chặn đúng như guard nhập (tiêu chí 11–15 của spec nhập): merge PR chạm vùng nguy hiểm chưa có login IT
     Approve trên commit đầu, merge thiếu `--match-head-commit` hay có `--auto`/`--admin`, đẩy lên nhánh chính (mọi cách viết, kể cả
     `git push` trơn khi đang ở hay theo dõi nhánh chính), đẩy ép, `gh api` có ghi, `curl`/`wget`/lệnh web tới GitHub, `gh auth token`,
-    `git credential`, và lệnh gián tiếp không đọc chính xác được có nhắc git/gh; câu lý do theo `language` của dấu. Đẩy nhánh làm việc,
-    merge PR thường, `git status`, `gh pr view` đi qua. Không có ở lớp 1: chặn sửa file `.claude/`/`.vibemaestro/`, kiểm cấu hình bị
+    `git credential`, và lệnh gián tiếp không đọc chính xác được có nhắc git/gh; câu lý do theo `language` của dấu. Đẩy là danh sách
+    cho phép (N1): chỉ `git push [-u] <remote> <nhánh|nguồn:nhánh>` với nhánh đích không phải nhánh chính, tới remote không có
+    `mirror`/`push` cấu hình; `git push` trơn, `--all/--mirror/--tags` bị chặn; cấu hình Git không bao giờ cho qua. `git config` chỉ
+    ghi được vài khoá; `git remote … --mirror` bị chặn; ghi vào `.git/` (lệnh shell có nhắc git, Edit/Write/MultiEdit/NotebookEdit)
+    bị chặn, trừ thư mục tạm của agent. Đẩy nhánh làm việc, merge PR thường, `git status`, `gh pr view` đi qua. Không có ở lớp 1: chặn sửa file `.claude/`/`.vibemaestro/`, kiểm cấu hình bị
     sửa, chặn tool MCP (lớp 2 giữ các việc đó). → AC5
 13. Khi `gh` lỗi, hết giờ hay trả JSON hỏng lúc kiểm một `gh pr merge` trong repo có dấu, hay `.vibemaestro/sdlc.json` không đọc
     được, thì lệnh merge đó bị chặn (không quyết được là nguy hiểm hay không); các lệnh khác không bị ảnh hưởng. → AC5

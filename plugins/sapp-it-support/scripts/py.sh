@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runs hook.py or helper.py of this folder with the first Python 3.9+ that really runs: python3, python, then `py -3` (the
 # Windows launcher). A candidate that only prints a message (the Microsoft Store stub) fails the probe and is skipped.
-# hook.py fails open: a Bash call whose hook input names none of the words hook.py looks at passes before any Python starts; no
-# Python, a crash or any exit but 2 lets the call through (exit 0). Only exit 2 blocks.
+# hook.py fails open: a call whose command or file path names none of the words hook.py looks at passes before any Python starts; no
+# Python, a crash or any exit but hook.py's block code 3 lets the call through (exit 0); 3 becomes 2, which blocks.
 dir=$(dirname "$0")
 script=$1
 case "$script" in
@@ -12,10 +12,11 @@ case "$script" in
     case "$input" in
       *'"agent_type"'*) ;;  # a subagent's call: hook.py decides (the it-support agent is held to its list)
       *)
-        # the command's JSON string, then the words of MENTION in hook.py as plain substrings (a wider net); a missing tool
-        # skips the filter, so hook.py decides
+        # the command's (or edited file's) JSON string, then the words hook.py looks for as plain substrings (a wider net); a
+        # missing tool skips the filter, so hook.py decides
         if command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
-          printf '%s' "$input" | sed -nE 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' |
+          printf '%s' "$input" |
+            sed -nE 's/.*"(command|file_path|notebook_path)"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\2/p' |
             tr -d "\"'\\\\^\`" | grep -qiE 'git|gh|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod'
           [ $? -eq 1 ] && exit 0
         fi ;;
@@ -28,7 +29,7 @@ for py in python3 python "py -3"; do
   if $py -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' </dev/null >/dev/null 2>&1; then
     if [ "$script" = hook.py ]; then
       printf '%s' "$input" | $py -I -B "$dir/hook.py"
-      [ $? -eq 2 ] && exit 2
+      [ $? -eq 3 ] && exit 2  # hook.py's block; Python's own exit 2 (cannot open the script) must not block
       exit 0
     fi
     exec $py -I -B "$dir/$script" "$@"

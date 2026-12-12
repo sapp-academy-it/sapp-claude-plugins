@@ -194,9 +194,10 @@ def it_approved(reviews, reviewers, head, author):
     return None
 
 
-def secret_problem(root, paths):
-    """(kind, path) of the first file that looks like a secret ("secret") or is over 50 MB ("big"), else None. paths are relative
-    to root; a path that is gone (a deletion) is skipped. Contents are scanned up to SCAN_TOTAL bytes in all."""
+def secret_problem(root, paths, sizes=True):
+    """(kind, path) of the first file with a secret's name ("secret"), with a token inside ("token") or, when sizes, over 50 MB
+    ("big"), else None. paths are relative to root; a path that is gone (a deletion) is skipped. Contents are scanned up to
+    SCAN_TOTAL bytes in all."""
     budget = SCAN_TOTAL
     for p in paths:
         if SECRET_NAME.search(p.replace("\\", "/")):
@@ -206,7 +207,7 @@ def secret_problem(root, paths):
             size = os.path.getsize(full)
         except OSError:
             continue
-        if size > MAX_FILE:
+        if size > MAX_FILE and sizes:
             return "big", p
         # shortcut: past SCAN_TOTAL bytes only names and sizes are checked, so a huge commit stays within the hook's time limit
         if os.path.isfile(full) and size <= SCAN_FILE and size <= budget:
@@ -214,7 +215,7 @@ def secret_problem(root, paths):
             try:
                 with open(full, "rb") as f:
                     if SECRET_TEXT.search(f.read().decode("utf-8", "replace")):
-                        return "secret", p
+                        return "token", p
             except OSError:
                 continue
     return None

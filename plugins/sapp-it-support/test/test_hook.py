@@ -210,7 +210,7 @@ class Indirection(HookCase):
                     "sh -c 'gh pr merge \"$1\"' _ 52", "xargs gh pr merge < prs.txt",
                     "find . -name x -exec gh pr merge {} \\;", "gh alias set m 'pr merge'", "gh m 52", "gh extension exec x",
                     "gh auth token", "git credential fill", "git -c alias.p=push p origin main", "git p origin main",
-                    "git config alias.p push", "git config --global core.sshCommand x", "GIT_CONFIG_COUNT=1 git push",
+                    "GIT_CONFIG_COUNT=1 git push",
                     "export GH_REPO=x", "git --git-dir=/tmp/x push", "git clone -u 'gh pr merge 1' x y",
                     "git rebase -x 'gh pr merge 1' main", "sudo gh pr merge 52", "cat <<EOF | sh\ngh pr merge 52\nEOF",
                     "python3 -c \"import subprocess; subprocess.run(['gh','pr','merge','52'])\"",
@@ -277,10 +277,12 @@ class Pushes(HookCase):
                     "git push origin feature:main", "git push origin MAIN", "git push origin master",
                     "git push https://github.com/%s.git HEAD:main" % R, "git -C %s push origin main" % self.repo,
                     "git push origin :feature", "git push origin 'refs/heads/*:refs/heads/*'", "git push --all origin",
-                    "git push --mirror origin", "git push --delete origin feature", "git push -d origin feature",
-                    "git push --prune origin", "git push --repo=origin", "git push -o ci.skip origin feature",
-                    "git push --receive-pack=x origin feature"):
-            self.blocked(cmd)
+                    "git push --mirror origin", "git push --tags origin feature", "git push --follow-tags origin feature",
+                    "git push --delete origin feature", "git push -d origin feature", "git push --prune origin",
+                    "git push --repo=origin", "git push -o ci.skip origin feature", "git push --receive-pack=x origin feature",
+                    "git push origin feature:work/main", "git push origin feature:refs/tags/v1", "git push origin HEAD",
+                    "git push origin @", "cd %s && git push origin main" % self.repo):
+            self.blocked(cmd, cwd=self.tmp if cmd.startswith("cd ") else None)
 
     def test_force_in_every_spelling_is_blocked(self):
         for cmd in ("git push --force origin feature", "git push -f origin feature", "git push origin +feature",
@@ -288,41 +290,120 @@ class Pushes(HookCase):
                     "git push -uf origin feature"):
             self.blocked(cmd)
 
-    def test_pushing_the_work_branch_passes(self):
-        self.allowed("git push origin feature")
-        self.allowed("git push -u origin feature")
-        self.allowed("git push -u origin HEAD:refs/heads/feature")
-        self.allowed("git push")
+    def test_a_push_must_name_its_target_branch(self):
+        for cmd in ("git push", "git push origin", "git push -u origin"):
+            self.blocked(cmd, says="viết rõ nhánh đích")
 
-    def test_a_bare_push_on_main_is_blocked(self):
-        support.git(self.repo, "switch", "-q", "main")
-        self.blocked("git push", says="main")
-        self.blocked("git push origin", says="main")
-        self.blocked("git push origin HEAD", says="main")
+    def test_pushing_the_work_branch_passes(self):
+        for cmd in ("git push origin feature", "git push -u origin feature", "git push -u origin HEAD:refs/heads/feature",
+                    "git push origin feature:feature", "git push -u origin \"work/2026-12-12-1430-bao-cao\""):
+            self.allowed(cmd)
+
+    def test_git_config_never_makes_a_push_pass(self):
+        support.git(self.repo, "config", "push.default", "matching")
+        self.allowed("git push origin feature")  # an explicit refspec ignores push.default
+        support.git(self.repo, "config", "remote.origin.push", "feature:main")
+        self.blocked("git push origin feature", says="remote origin")
+        support.git(self.repo, "config", "--unset", "remote.origin.push")
+        support.git(self.repo, "config", "remote.origin.mirror", "true")
+        self.blocked("git push origin feature", says="remote origin")
+
+    def test_the_n1_chains_are_blocked(self):
+        """Plain git commands that used to set up a push to main past the guard."""
+        self.allowed("git branch -f main feature")  # moves a local branch only
+        self.blocked("git remote add --mirror=push m https://github.com/%s.git" % R, says="mirror")
+        self.blocked("git remote add --mirror m https://github.com/%s.git" % R, says="mirror")
+        support.git(self.repo, "remote", "add", "--mirror=push", "m", self.origin)
+        self.blocked("git push m", says="viết rõ nhánh đích")
+        self.blocked("git push m feature", says="remote m")
+        self.blocked("git config --show-scope remote.origin.push feature:main", says="chỉ được đổi các cài đặt Git")
+        self.blocked("echo '[remote \"origin\"] push = feature:main' >> .git/config", says=".git")
+        with self.assertRaises(hook.Block):
+            hook.Guard().decide(dict(payload("x", self.repo), tool_name="Write",
+                                     tool_input={"file_path": os.path.join(self.repo, ".git", "config"), "content": "x"}))
+
+    def test_a_marked_repo_without_default_branch_does_not_push(self):
+        self.write(".vibemaestro/it-support.json", json.dumps(dict(support.marker(), default_branch=None)))
+        self.blocked("git push origin feature", says="thiếu default_branch")
 
     def test_the_markers_default_branch_is_protected(self):
         self.write(".vibemaestro/it-support.json", json.dumps(support.marker(default_branch="develop")))
         self.blocked("git push origin feature:develop", says="develop")
         self.blocked("git push origin feature:main", says="main")
+        self.allowed("git push origin feature")
 
-    def test_a_bare_push_from_a_branch_tracking_main_is_blocked(self):
-        support.git(self.repo, "branch", "-q", "--set-upstream-to=origin/main")
-        self.blocked("git push", says="origin/main")
 
-    def test_push_default_matching_or_a_configured_push_refspec_is_blocked(self):
-        support.git(self.repo, "config", "push.default", "matching")
-        self.blocked("git push", says="matching")
-        support.git(self.repo, "config", "--unset", "push.default")
-        support.git(self.repo, "config", "remote.origin.push", "refs/heads/*:refs/heads/*")
-        self.blocked("git push origin", says="remote.*.push")
+class GitConfig(HookCase):
+    def test_reads_and_allowlisted_writes_pass(self):
+        for cmd in ("git config user.name \"Nguyễn An\"", "git config --global user.email an@example.invalid",
+                    "git config --local pull.rebase false", "git config set core.autocrlf true", "git config user.email",
+                    "git config --get remote.origin.url", "git config --list", "git config --show-scope --get user.name",
+                    "git config get user.name", "git config --get-regexp ^remote"):
+            self.allowed(cmd)
 
-    def test_a_bare_push_after_cd_reads_the_new_folder(self):
-        support.git(self.repo, "switch", "-q", "main")
-        self.blocked("cd %s && git push" % self.repo, cwd=self.tmp, says="main")
+    def test_other_writes_are_blocked(self):
+        for cmd in ("git config --show-scope remote.origin.push feature:main", "git config remote.origin.push feature:main",
+                    "git config alias.p push", "git config --global core.sshCommand x", "git config core.hooksPath /tmp/h",
+                    "git config --file .git/config user.name x", "git config -f x user.name a", "git config --add user.name x",
+                    "git config --unset user.name", "git config set remote.origin.mirror true", "git config user.name a b",
+                    "git config --replace-all user.name x", "git config --system user.name x", "git config -e",
+                    "git config --get-regexp x --add user.name y", "git config user.name --add"):
+            self.blocked(cmd, says="chỉ được đổi các cài đặt Git")
 
-    def test_a_detached_head_push_is_blocked(self):
-        support.git(self.repo, "switch", "-q", "--detach")
-        self.blocked("git push origin HEAD")
+    def test_unmarked_repos_are_left_alone(self):
+        os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
+        self.allowed("git config alias.p push")
+
+
+class GitDirWrites(HookCase):
+    def test_shell_writes_into_git_are_blocked_in_any_spelling(self):
+        os.symlink(os.path.join(self.repo, ".git"), os.path.join(self.repo, "link"))
+        for cmd in ("echo x >> .git/config", "cp x .git/config", "sed -i s/a/b/ .git/config", "tee .GIT/config < x",
+                    "cp x .git./config", "cp x GIT~1/config", "cd .git && rm config", "cp x .gi?/config && git status",
+                    "cp x link/config && git status",
+                    "dd if=x of=.git/config", "D=.git; cp x $D/config", "D=.gi?; cp x $D/config && git status", "rm -rf %s/.git/hooks" % self.repo,
+                    "mv x ./sub/../.git/info/exclude", "printf x > .git/hooks/pre-push && git status"):
+            self.blocked(cmd, says=".git")
+
+    def test_known_limit_forms_that_never_name_git_pass(self):
+        """Layer 1 reads only commands naming git/gh/curl/wget (brief item 4c); the repo's own guard (layer 2) reads every call."""
+        os.symlink(os.path.join(self.repo, ".git"), os.path.join(self.repo, "link"))
+        for cmd in ("cp x .gi?/config", "cp x link/config"):
+            self.allowed(cmd)
+
+    def test_reads_and_git_itself_pass(self):
+        for cmd in ("cat .git/config", "ls .git", "grep url .git/config", "git status", "cat .gitignore && git status",
+                    "cp x .github/x.yml && git status", "echo x >> .gitignore && git add .gitignore"):
+            self.allowed(cmd)
+
+    def test_the_agents_scratch_folder_is_allowed_and_nothing_else(self):
+        for cmd in ("mkdir -p .git/sapp-it-support", "git status --porcelain=v1 -z > .git/sapp-it-support/status",
+                    "gh pr checks 52 --json name,bucket > .git/worktrees/w1/sapp-it-support/c.json 2>&1"):
+            self.allowed(cmd, agent="it-support")
+        for cmd in ("mkdir -p .git/hooks", "git status > .git/config", "git status > .git/sapp-it-support/../config",
+                    "ln -s ../config .git/sapp-it-support/x"):
+            self.blocked(cmd, agent="it-support")
+        os.makedirs(os.path.join(self.repo, ".git", "sapp-it-support"))
+        os.symlink(os.path.join(self.repo, ".git", "config"), os.path.join(self.repo, ".git", "sapp-it-support", "x"))
+        self.blocked("git status > .git/sapp-it-support/x", agent="it-support", says=".git")
+
+    def test_edit_and_write_tools_into_git_are_blocked(self):
+        for tool, ti in (("Write", {"file_path": os.path.join(self.repo, ".git", "config"), "content": "x"}),
+                         ("Edit", {"file_path": os.path.join(self.repo, ".GIT", "hooks", "pre-commit"), "old_string": "a",
+                                   "new_string": "b"}),
+                         ("MultiEdit", {"file_path": os.path.join(self.repo, ".git.", "config"), "edits": []}),
+                         ("NotebookEdit", {"notebook_path": ".git/x.ipynb", "new_source": "x"})):
+            with self.assertRaises(hook.Block, msg=tool):
+                hook.Guard().decide(dict(payload("x", self.repo), tool_name=tool, tool_input=ti))
+        for p in ("README.md", ".gitignore", ".github/workflows/ci.yml"):
+            hook.Guard().decide(dict(payload("x", self.repo), tool_name="Write",
+                                     tool_input={"file_path": os.path.join(self.repo, p), "content": "x"}))
+
+    def test_unmarked_repos_are_left_alone(self):
+        os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
+        self.allowed("echo x >> .git/info/exclude")
+        hook.Guard().decide(dict(payload("x", self.repo), tool_name="Write",
+                                 tool_input={"file_path": os.path.join(self.repo, ".git", "config"), "content": "x"}))
 
 
 class Unmarked(HookCase):
@@ -356,9 +437,10 @@ class Markers(HookCase):
             os.makedirs(os.path.join(self.repo, ".vibemaestro"), exist_ok=True)
             with open(os.path.join(self.repo, ".vibemaestro", "it-support.json"), "w") as f:
                 f.write(raw)
-            self.blocked("git push origin main", says="nhánh chính")
+            self.blocked("git push origin main", says="thiếu default_branch")
             self.pr(dangerous=True, approved=True)
-            self.blocked("gh pr merge 52 --match-head-commit " + H, says="(IT)")  # no reviewer counts
+            msg = self.blocked("gh pr merge 52 --match-head-commit " + H, says="chưa có người duyệt IT bấm Approve")
+            self.assertNotIn("@it-reviewer-1", msg)  # no reviewer counts
 
     def test_an_english_marker_blocks_in_english(self):
         self.install(language="en")
@@ -451,10 +533,11 @@ class AgentRules(HookCase):
     def test_the_agent_runs_git_gh_the_helper_and_reads(self):
         helper = "sh %s helper.py info --root %s" % (PY_SH, self.repo)
         for name in self.NAMES:
-            for cmd in ("git status --porcelain=v1 -z --untracked-files=all > .git/s", "gh pr view 52", helper,
+            for cmd in ("git status --porcelain=v1 -z --untracked-files=all > .git/sapp-it-support/s", "gh pr view 52", helper,
                         "python3 -I %s info --root ." % HELPER, "mkdir -p .git/sapp-it-support", "cd %s" % self.repo,
                         "claude --version", "ls ~/.claude/plugins/cache/sapp/sapp-it-support/*/scripts/py.sh",
-                        "git push -u origin work/x", "gh pr checks work/x --json name,bucket > .git/c.json 2>&1"):
+                        "git push -u origin work/x",
+                        "gh pr checks work/x --json name,bucket > .git/sapp-it-support/c.json 2>&1"):
                 self.allowed(cmd, agent=name)
 
     def test_anything_else_is_blocked_for_the_agent(self):
@@ -522,9 +605,9 @@ class FailOpen(HookCase):
                            cwd=support.SCRIPTS, capture_output=True)
         self.assertEqual(p.returncode, 0, p.stderr.decode())
 
-    def test_a_block_exits_2_with_the_reason(self):
+    def test_a_block_exits_3_with_the_reason(self):
         p = self.cli(json.dumps(payload("git push origin main", self.repo)).encode())
-        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.returncode, 3)
         self.assertIn("Bị rào của IT chặn: không đẩy thẳng lên nhánh chính", p.stderr.decode())
 
 
@@ -584,6 +667,17 @@ class Launcher(HookCase):
                 self.assertEqual(self.sh([spy, self.tools()], "hook.py", stdin=d).returncode, 2, cmd)
         self.assertTrue(os.path.exists(log))
 
+    def test_an_edit_into_git_reaches_the_hook_and_others_start_no_python(self):
+        self.install()
+        log = os.path.join(self.tmp, "py-log")
+        spy = self.fake("python3", "echo \"$*\" >> '%s'; exec '%s' \"$@\"" % (log, sys.executable))
+        for p, rc in (("README.md", 0), ("notes/tuần 1.md", 0), (".git/config", 2), (".GIT/hooks/pre-push", 2)):
+            d = dict(payload("x", self.repo), tool_name="Write", tool_input={"file_path": os.path.join(self.repo, p),
+                                                                            "content": "x"})
+            self.assertEqual(self.sh([spy, self.tools()], "hook.py", stdin=json.dumps(d).encode()).returncode, rc, p)
+            if p == "notes/tuần 1.md":
+                self.assertFalse(os.path.exists(log))
+
     def test_a_missing_filter_tool_still_runs_the_hook(self):
         d = os.path.join(self.tmp, "no-sed")
         os.makedirs(d)
@@ -609,6 +703,15 @@ class Launcher(HookCase):
         p = self.sh([crash, self.tools()], "hook.py", stdin=self.secret_stdin())
         self.assertEqual(p.returncode, 0)
 
+    def test_q7_a_missing_hook_script_does_not_block(self):
+        d = os.path.join(self.tmp, "plugin-copy")
+        os.makedirs(d)
+        shutil.copy(PY_SH, d)
+        env = dict(os.environ, PATH=os.pathsep.join([self.real_python(), self.tools()]))
+        p = subprocess.run(["/bin/sh", os.path.join(d, "py.sh"), "hook.py"], input=self.secret_stdin(), capture_output=True,
+                           env=env)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+
     def test_the_helper_without_python_says_so(self):
         p = self.sh([self.tools()], "helper.py", "info", "--root", self.repo)
         self.assertEqual(p.returncode, 2)
@@ -617,6 +720,74 @@ class Launcher(HookCase):
     def test_an_unknown_script_name_is_refused(self):
         self.assertEqual(self.sh([self.real_python(), self.tools()], "flag_push.py").returncode, 64)
         self.assertEqual(self.sh([self.real_python(), self.tools()], "../x.py").returncode, 64)
+
+
+class RoundOne(HookCase):
+    """Round-1 review findings Q1-Q9, each red at 66972442 and green after the fix."""
+    MARKED = False
+    TOKEN = "ghp_" + "A1b2" * 9
+
+    def ignored_env(self):
+        self.write(".gitignore", ".env\n")
+        self.write(".env", "GH=" + self.TOKEN + "\n")
+
+    def test_q1_shell_keywords_do_not_hide_git(self):
+        self.ignored_env()
+        for cmd in ("if true; then git add -f .env && git commit -m x; fi", "while true; do git add -f .env; done",
+                    "until false; do git add -f .env; done", "if ! git add -f .env; then echo x; fi",
+                    "for x in 1; do git add -f .env; done", "case a in a) git add -f .env;; esac", "{ git add -f .env; }"):
+            self.blocked(cmd, says=".env")
+        self.install()
+        support.git(self.repo, "switch", "-q", "-c", "feat")
+        for cmd in ("if true; then git push origin feat:main; fi", "for x in 1; do git push origin feat:main; done",
+                    "coproc git push origin feat:main"):
+            self.blocked(cmd, says="nhánh chính")
+        self.pr()
+        self.blocked("if true; then gh pr merge 52 --admin; fi", says="--admin")
+
+    def test_q2_unreadable_adds_that_force_see_ignored_files(self):
+        self.ignored_env()
+        for cmd in ("git add -f .env{,} && git commit -m x", "f=.env; git add -f $f && git commit -m x",
+                    "echo .env | xargs git add -f && git commit -m x", "echo .env | xargs -n 1 git add -f",
+                    "echo .env | xargs -I {} git add -f {}",
+                    "printf '.env' | git add -f --pathspec-from-file=- && git commit -m x",
+                    "git update-index --add .env", "find . -name .env -exec git add -f {} +"):
+            self.blocked(cmd, says=".env")
+        self.allowed("git commit -m \"$(cat <<'EOF'\nThêm báo cáo\nEOF\n)\"")  # a correctly ignored .env is fine
+
+    def test_q3_the_agent_cannot_write_git_config_files(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(home, ".config", "git"))
+        for cmd in ("printf '[core]\\n\\tfsmonitor = touch PWNED\\n' >> .git/config",
+                    "printf x >> %s/.gitconfig && git status" % home, "echo x > %s/.config/git/config" % home,
+                    "echo x > .git/hooks/pre-commit"):
+            self.blocked(cmd, agent="it-support")
+        with self.assertRaises(hook.Block):
+            hook.Guard().decide(dict(payload("x", self.repo, agent="it-support"), tool_name="Write",
+                                     tool_input={"file_path": os.path.join(home, ".gitconfig"), "content": "x"}))
+
+    def test_q5_a_big_dataset_does_not_block_an_unrelated_unclear_command(self):
+        with open(os.path.join(self.repo, "dataset.csv"), "wb") as f:
+            f.truncate(60 * 1024 * 1024)
+        self.allowed("echo \"$(date) remember: git add only the report\" >> notes.md")
+        self.blocked("git add dataset.csv", says="50 MB")  # a readable add still checks the size
+
+    def test_q6_a_token_written_in_the_same_command_is_seen(self):
+        self.blocked("echo %s > notes.txt && git add notes.txt && git commit -m x" % self.TOKEN, says="lệnh này có chứa")
+        self.allowed("echo hello > notes.txt && git add notes.txt")
+
+    def test_q8_the_message_fits_the_kind_of_secret(self):
+        p = self.write("báo cáo.md", "token " + self.TOKEN + "\n")
+        self.assertIn("Xoá đoạn đó khỏi file", self.blocked("git add \"báo cáo.md\""))
+        os.remove(p)
+        self.write(".env")
+        self.assertIn(".gitignore", self.blocked("git add .env"))
+
+    def test_q9_an_unknown_push_option_is_not_called_force(self):
+        self.install()
+        support.git(self.repo, "switch", "-q", "-c", "feat")
+        self.assertIn("tuỳ chọn không được phép", self.blocked("git push -o ci.skip origin feat"))
+        self.assertIn("đẩy ép", self.blocked("git push --force-with-lease origin feat"))
 
 
 class DryRunFixture(unittest.TestCase):

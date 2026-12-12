@@ -25,7 +25,7 @@ File `.vibemaestro/it-support.json` ở gốc git của repo (thư mục `git re
 | `it_contact` | có | chữ tự do: nhân viên nhắn IT ở đâu. Xuất hiện nguyên văn trong mọi câu "nhắn IT" |
 | `language` | có | `vi` hay `en`: ngôn ngữ của câu chặn và câu agent nói |
 | `extra_dangerous` | không | glob thêm vào vùng cần IT duyệt |
-| `default_branch` | không | nhánh chính; vắng thì là nhánh HEAD của remote (`origin/HEAD`), không đọc được thì `main` |
+| `default_branch` | có | nhánh chính. Vắng hay sai dạng: mọi lệnh đẩy trong repo bị chặn (rào không đoán nhánh chính từ cấu hình Git trên máy). `main` và `master` luôn được bảo vệ thêm |
 
 Khoá lạ bị bỏ qua (lớp 2 được thêm khoá). Một khoá sai kiểu hay sai dạng lấy giá trị mặc định an toàn: không người duyệt nào được
 tính, `language` `vi`, liên hệ "kênh liên hệ nội bộ của IT", glob sai bị bỏ. Có file dấu, dù hỏng, là repo có dấu: một dấu hỏng không
@@ -49,9 +49,12 @@ cũng tính. `merge.deny_globs` không đọc được thì không quyết đư�
 | | Lớp 1: plugin `sapp-it-support` | Lớp 2: hook riêng của repo |
 | :--- | :--- | :--- |
 | Ở đâu | máy mọi nhân viên, mọi repo | chỉ repo IT đã cài |
-| Xét | lệnh Bash nhắc git, gh, curl, wget, lệnh web; mọi lệnh của agent `it-support` | mọi lời gọi tool |
+| Xét | lệnh Bash nhắc git, gh, curl, wget, lệnh web; Edit/Write vào đường dẫn có chữ git; mọi lệnh của agent `it-support` | mọi lời gọi tool |
 | Chặn secret khi `git add`/`git commit` | mọi repo | theo bộ cài của IT |
 | Chặn merge/đẩy nguy hiểm | chỉ repo có dấu (và mọi repo với agent `it-support`) | có |
+| Đẩy | chỉ dạng `git push [-u] <remote> <nhánh>` hay `<nguồn>:<nhánh>`, nhánh đích không phải nhánh chính, remote không có cấu hình `mirror` hay `push`; cấu hình Git trên máy không bao giờ làm một lệnh đẩy được qua | có |
+| `git config` ghi | chỉ `user.name`, `user.email`, `core.autocrlf`, `core.longpaths`, `core.quotepath`, `init.defaultBranch`, `pull.rebase`, `push.autoSetupRemote` | theo bộ cài của IT |
+| Ghi vào thư mục `.git` (lệnh shell, Edit/Write) | chặn, trừ thư mục tạm `.git/sapp-it-support/` của agent | có |
 | Chặn sửa `.claude/`, `.vibemaestro/`, tool MCP | không | có |
 | Khi chính nó lỗi (không Python, hết giờ, crash) | cho qua | chặn |
 

@@ -4,16 +4,18 @@
 (a) In every repo: `git add`/`git stage`/`git commit` that would put a file looking like a secret, or one over 50 MB, into a commit
     is blocked.
 (b) Only where the repo's git root holds .vibemaestro/it-support.json (the marker IT's repo setup writes), and for every call of
-    the it-support agent: no merge of a PR touching IT-review paths without an IT approval on its head, no push to the main
-    branch, no force-push, no GitHub writes by `gh api`/curl, no indirect command that mentions git/gh in a form this file cannot
-    read exactly. The it-support agent may run only git, gh, the plugin's helper and a few read-only commands, and never merges a
+    the it-support agent: no merge of a PR touching IT-review paths without an IT approval on its head; a push only as an explicit
+    refspec to a branch that is not the main branch (git config is never trusted to allow one); no force-push; no GitHub writes by
+    `gh api`/curl; `git config` writes only for a few keys; no write into a `.git` folder (shell or Edit/Write); no indirect
+    command that mentions git/gh in a form this file cannot read exactly. The it-support agent may run only git, gh, the plugin's helper and a few read-only commands, and never merges a
     PR that touches IT-review paths.
 
 A Bash command that does not name git, gh, curl, wget or a web cmdlet passes at once. Exit 0 lets the call through; exit 2 blocks
-it, the reason on stderr. Fail open: bad input, a crash or a missing Python lets the call through, because this hook runs for
+it, the reason on stderr (hook.py exits BLOCK_EXIT, which py.sh turns into 2). Fail open: bad input, a crash or a missing Python lets the call through, because this hook runs for
 everyone and must never stop work that has nothing to do with Git; the repo's own guard (layer 2) is the one that fails closed.
 Known limit: a program Claude writes and runs can still reach GitHub with the user's token. Python 3.9+, standard library only.
 """
+import glob
 import json
 import os
 import re
@@ -27,6 +29,8 @@ sys.path.insert(0, HERE)
 import itlib  # noqa: E402
 
 AGENTS = {"it-support", "sapp-it-support:it-support"}
+FILE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+SCRATCH = "sapp-it-support"  # the agent's scratch folder inside .git (git rev-parse --git-path sapp-it-support); git never reads it
 GH_TIMEOUT = 20
 
 # a command naming none of these words, as whole words after quotes and escapes are dropped, is not this hook's business
@@ -41,6 +45,13 @@ NEVER = {"eval", "source", ".", "alias", "unalias", "function", "trap", "enable"
          "invoke-expression", "iex", "start-process", "saps", "invoke-command", "icm", "start-job", "watch", "parallel",
          "script", "expect", "at", "batch", "crontab", "schtasks", "git-receive-pack", "git-upload-pack", "hub"}
 WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "time", "timeout", "nice", "stdbuf", "ionice", "chronic"}
+# shell words that open or close a compound command: the command proper comes after them (`if git push ...; then ...`)
+KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "select", "case", "esac", "in", "!",
+            "coproc", "{", "}", "[[", "]]"}
+# an add that also takes ignored files, or reads its list where the hook cannot see it
+FORCED = re.compile(r"(?<![a-z0-9])(?:add|stage)(?![a-z0-9])[^;&|\n]*(?:\s-[a-z]*f[a-z]*(?![a-z0-9])|--force|--pathspec-from-file)|"
+                    r"update-index")
+BLOCK_EXIT = 3  # py.sh turns it into 2; Python itself exits 2 when it cannot start a script, which must not block
 READ_ONLY = {"cat", "head", "tail", "less", "more", "ls", "dir", "grep", "egrep", "fgrep", "rg", "wc", "file", "stat", "diff",
              "cmp", "sha256sum", "sha1sum", "md5sum", "jq", "tree", "test", "[", "echo", "printf", "realpath", "readlink",
              "basename", "dirname", "pwd", "true", "false"}
@@ -59,8 +70,11 @@ GIT_RUNS = ("--upload-pack", "--receive-pack", "--exec", "--config", "--template
 GIT_CONFIG_OK = {"user.name", "user.email", "pull.rebase", "push.autosetupremote", "init.defaultbranch", "core.autocrlf",
                  "core.quotepath", "core.longpaths"}
 PUSH_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--porcelain", "-n", "--dry-run", "--progress",
-              "--no-progress", "--no-verify", "--verify", "--atomic", "--no-atomic", "--follow-tags", "--no-follow-tags",
-              "--tags"}
+              "--no-progress", "--no-verify", "--verify", "--atomic", "--no-atomic"}
+CONFIG_MODIFIERS = {"--global", "--local", "--show-origin", "--show-scope", "--name-only", "-z", "--null", "--includes",
+                    "--no-includes", "--bool", "--int", "--path"}
+CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
+BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 COMMIT_VALUE = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message", "-t", "--template",
                 "--author", "--date", "--fixup", "--squash", "--cleanup", "--trailer"}
 COMMIT_MORE = {"--all", "--include", "--only", "--interactive", "--patch", "--pathspec-from-file"}
@@ -78,6 +92,11 @@ API_FIELD = {"-f", "-F", "--field", "--raw-field"}
 
 MSG = {
     "vi": {
+        "token": "chưa lưu được vì file %s có chứa thứ trông như mật khẩu, khoá hay token. Xoá đoạn đó khỏi file (mật khẩu để ở "
+                 "chỗ khác, không để trong repo) rồi lưu lại. Nếu đã lỡ lên GitHub, nhắn IT ngay qua %s",
+        "token_cmd": "lệnh này có chứa thứ trông như mật khẩu, khoá hay token và sẽ lưu nó vào Git. Đừng ghi mật khẩu vào file "
+                     "trong repo; cần thì hỏi IT qua %s",
+        "push_flag": "lệnh đẩy có tuỳ chọn không được phép (%s); chỉ dùng git push -u origin <nhánh làm việc>",
         "head": "Bị rào của IT chặn: ",
         "unclear": "lệnh không rõ ràng, hãy viết lệnh thẳng (không biến, không lồng lệnh, không bí danh, không script tự viết). "
                    "Muốn lưu việc hay gửi lên GitHub thì nói \"nhờ it-support lưu việc\" để agent it-support làm",
@@ -87,7 +106,7 @@ MSG = {
                   "ngay qua %s",
         "big": "chưa lưu được vì file %s lớn hơn 50 MB, quá lớn để đưa lên GitHub. Để file ở chỗ khác (ổ chung, Google Drive), "
                "thêm tên nó vào file .gitignore rồi lưu lại; cần thì hỏi IT qua %s",
-        "merge": "PR #%s chạm vùng cần IT duyệt (%s) mà chưa có người duyệt IT (%s) bấm Approve trên bản mới nhất. Không merge, "
+        "merge": "PR #%s chạm vùng cần IT duyệt (%s) mà chưa có người duyệt IT%s bấm Approve trên bản mới nhất. Không merge, "
                  "không tìm đường khác: nhờ agent it-support gửi PR cho IT rồi làm việc khác trong lúc chờ",
         "agent_merge": "PR #%s chạm vùng cần IT duyệt (%s): agent it-support không bao giờ merge PR này, kể cả khi IT đã "
                        "Approve; IT sẽ merge",
@@ -97,6 +116,12 @@ MSG = {
         "push_main": "không đẩy thẳng lên nhánh chính (%s); nhờ agent it-support tạo PR",
         "force": "không đẩy ép (force), không xoá hay đẩy hàng loạt nhánh (%s)",
         "github_write": "không ghi lên GitHub bằng đường này (%s); việc GitHub đi qua agent it-support",
+        "push_plain": "viết rõ nhánh đích khi đẩy, dạng git push -u origin <tên nhánh làm việc> (%s); nhờ agent it-support gửi "
+                      "lên",
+        "push_remote": "remote %s có cấu hình đẩy riêng (mirror hay push), có thể đẩy nhầm lên nhánh chính; nhắn IT",
+        "no_default": "dấu IT của repo này thiếu default_branch nên chưa đẩy được; nhắn IT",
+        "config": "chỉ được đổi các cài đặt Git sau: %s (lệnh: %s); cần đổi cài đặt khác thì nhắn IT",
+        "git_dir": "không sửa trực tiếp thư mục .git (%s): đó là cấu hình riêng của Git; cần đổi gì thì nhắn IT",
         "error": "rào của IT không kiểm được lệnh này (%s) nên chặn cho an toàn. Thử lại sau; nếu lặp lại, nhờ agent it-support "
                  "kiểm tra lỗi hoặc nhắn IT",
         "agent": "agent it-support chỉ chạy git, gh, script trợ giúp của plugin và vài lệnh chỉ đọc, viết thẳng (không biến, "
@@ -104,6 +129,11 @@ MSG = {
         "it": "IT",
     },
     "en": {
+        "token": "not saved: %s contains something that looks like a password, key or token. Remove it from the file (keep "
+                 "passwords outside the repo), then save again. If it already reached GitHub, message IT now via %s",
+        "token_cmd": "this command holds something that looks like a password, key or token and would save it into Git. Do not "
+                     "write passwords into repo files; ask IT via %s if needed",
+        "push_flag": "the push has an option that is not allowed (%s); use only git push -u origin <work branch>",
         "head": "Blocked by the IT guard: ",
         "unclear": "the command is not clear; write it plainly (no variables, no nested commands, no aliases, no ad-hoc scripts). "
                    "To save or send work, say \"ask it-support to save my work\" and the it-support agent does it",
@@ -113,7 +143,7 @@ MSG = {
                   "now via %s",
         "big": "not saved: %s is over 50 MB, too big for GitHub. Keep it elsewhere (shared drive, Google Drive), add its name to "
                ".gitignore, then save again; ask IT via %s if needed",
-        "merge": "PR #%s touches paths that need IT review (%s) and no IT reviewer (%s) approved its latest commit. Do not merge "
+        "merge": "PR #%s touches paths that need IT review (%s) and no IT reviewer%s approved its latest commit. Do not merge "
                  "and do not look for another way: ask the it-support agent to send it to IT, then work on something else",
         "agent_merge": "PR #%s touches paths that need IT review (%s): the it-support agent never merges it, even after an IT "
                        "approval; IT merges it",
@@ -123,6 +153,12 @@ MSG = {
         "push_main": "no direct push to the main branch (%s); ask the it-support agent to open a PR",
         "force": "no force-push, no branch deletion or mass push (%s)",
         "github_write": "no writes to GitHub this way (%s); GitHub work goes through the it-support agent",
+        "push_plain": "name the target branch when pushing, as git push -u origin <work branch> (%s); ask the it-support agent to "
+                      "send the work",
+        "push_remote": "remote %s has its own push setup (mirror or push), which may push to the main branch; message IT",
+        "no_default": "this repo's IT marker has no default_branch, so pushing is off; message IT",
+        "config": "only these Git settings may change: %s (command: %s); message IT for any other",
+        "git_dir": "the .git folder is not to be edited directly (%s): it is Git's own setup; message IT if something must change",
         "error": "the IT guard could not check this command (%s), so it blocks to stay safe. Try again later; if it repeats, ask "
                  "the it-support agent to troubleshoot or message IT",
         "agent": "the it-support agent runs only git, gh, the plugin's helper and a few read-only commands, written plainly (no "
@@ -215,6 +251,44 @@ def dry_run_paths(out):
     return paths
 
 
+def git_dirs(p, cwd):
+    """[(the folder holding the .git folder, the path parts after .git)], one per form of p (as written, and with links
+    resolved) that lies in a .git folder by name, by any case, with the trailing dots or spaces or `:stream` Windows drops, or by
+    an 8.3 name (GIT~1). Empty: p is outside every .git folder."""
+    full = os.path.expanduser(p)
+    full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
+    hits = []
+    for cand in (os.path.normpath(full), os.path.realpath(full)):
+        parts = cand.replace("\\", "/").split("/")
+        for k, seg in enumerate(parts):
+            n = unicodedata.normalize("NFC", seg).split(":")[0].rstrip(" .").casefold()
+            if n == ".git" or re.match(r"^git~\d", n):
+                hits.append(("/".join(parts[:k]) or "/", parts[k + 1:]))
+                break
+    return hits
+
+
+def git_config_file(p, cwd):
+    """A Git config file outside the repo (~/.gitconfig, /etc/gitconfig, ~/.config/git/config or attributes): one line there
+    can make every later git command run a program."""
+    full = os.path.expanduser(p)
+    full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
+    for cand in (os.path.normpath(full), os.path.realpath(full)):
+        parts = [unicodedata.normalize("NFC", x).rstrip(" .").casefold() for x in cand.replace("\\", "/").split("/")]
+        if parts[-1] in (".gitconfig", "gitconfig") or len(parts) > 1 and parts[-2] == "git" and parts[-1] in ("config",
+                                                                                                                  "attributes"):
+            return True
+    return False
+
+
+def scratch(hits):
+    """Every form lies in the agent's scratch folder in .git (or in .git/worktrees/<name>/), which git never reads."""
+    def one(hit):
+        after = [x.casefold() for x in hit[1] if x]
+        return after[:1] == [SCRATCH] or (len(after) >= 3 and after[0] == "worktrees" and after[2] == SCRATCH)
+    return bool(hits) and all(one(h) for h in hits)
+
+
 def nul_list(out):
     return [p for p in out.split("\0") if p]
 
@@ -234,17 +308,23 @@ class Guard:
 
     def decide(self, d):
         """Raise Block to block; return to let the call through (also on any input this hook cannot read: fail open)."""
-        if not isinstance(d, dict) or d.get("tool_name") != "Bash":
+        if not isinstance(d, dict) or d.get("tool_name") not in FILE_TOOLS | {"Bash"}:
             return
         ti, cwd = d.get("tool_input"), d.get("cwd")
-        cmd = ti.get("command") if isinstance(ti, dict) else None
-        if not isinstance(cmd, str) or not isinstance(cwd, str) or not os.path.isabs(cwd):
+        if not isinstance(ti, dict) or not isinstance(cwd, str) or not os.path.isabs(cwd):
             return
         self.agent = d.get("agent_type") in AGENTS
+        if d["tool_name"] in FILE_TOOLS:
+            return self.file_tool(ti.get("file_path", ti.get("notebook_path")), cwd)
+        cmd = ti.get("command")
+        if not isinstance(cmd, str):
+            return
         if not self.agent and not mentions(cmd):
             return
         self.home = cwd
         self.lang = itlib.config(self.root(cwd))["language"]
+        if STAGES.search(flat(cmd)) and itlib.SECRET_TEXT.search(cmd) and self.root(cwd):
+            self.block("token_cmd", itlib.config(self.root(cwd))["it_contact"])
         try:
             self.shell(cmd, cwd, 0)
         except itlib.Fail as e:
@@ -255,11 +335,24 @@ class Guard:
             if STAGES.search(flat(cmd)):  # (a) on a command it cannot read: every file a commit could take
                 root = self.root(cwd)
                 if root:
-                    self.screen(root, self.wide(root))
+                    self.screen_wide(root, bool(FORCED.search(flat(cmd))))
+
+    def file_tool(self, p, cwd):
+        """Edit/Write into a .git folder: blocked where (b) applies, for the repo of cwd or of that .git folder."""
+        if not isinstance(p, str) or not p:
+            return
+        hits = git_dirs(p, cwd)
+        if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or \
+                git_config_file(p, cwd) and self.strict(cwd):
+            self.lang = itlib.config(self.root(cwd) or hits[0][0])["language"]
+            self.block("git_dir", p)
 
     def root(self, cwd):
         """The git root of cwd (cached), or None outside a repo."""
         cwd = cwd or self.home
+        inside = git_dirs(cwd, cwd) if cwd else []
+        if inside:  # git cannot name the work tree from inside .git; the folder holding .git is the repo
+            return os.path.normpath(inside[0][0])
         if cwd not in self.roots:
             rc, out, _ = run(["git", "-C", cwd, "rev-parse", "--show-toplevel"]) if cwd and os.path.isdir(cwd) else (1, "", "")
             self.roots[cwd] = os.path.normpath(out.strip()) if rc == 0 and out.strip() else None
@@ -280,9 +373,13 @@ class Guard:
             return
         texts = [w.text for w in args]
         paths = None
-        if not any(w.dynamic for w in args):
+        if not any(w.dynamic for w in args) and not any(t.startswith("--pathspec-from-file") for t in texts):
             paths = self.commit_paths(root, texts) if sub == "commit" else self.add_paths(cwd, texts)
-        self.screen(root, self.wide(root) if paths is None else paths)
+        if paths is None:
+            forced = sub != "commit" and any(t == "--force" or t.startswith("--pathspec-from-file") or
+                                             re.match(r"^-[a-zA-Z]*f", t) for t in texts)
+            return self.screen_wide(root, forced)
+        self.screen(root, paths)
 
     def add_paths(self, cwd, texts):
         """What `git add <texts>` would add, from git's own dry run (root-relative), or None when it cannot say."""
@@ -322,18 +419,24 @@ class Guard:
             paths += nul_list(changed)
         return paths
 
-    def wide(self, root):
-        """Every file a commit could take: staged, tracked with changes, new and not ignored."""
-        paths = []
-        for args in (["diff", "--cached", "--name-only", "-z", "--diff-filter=d"], ["diff", "--name-only", "-z", "--diff-filter=d"],
-                     ["ls-files", "-z", "-o", "--exclude-standard"]):
-            rc, out, _ = run(["git", "-C", root] + args, timeout=60)
-            if rc == 0:
-                paths += nul_list(out)
-        return paths
+    def screen_wide(self, root, forced):
+        """(a) when the hook cannot tell what a command stages: every file it could take. Staged and changed tracked files are
+        checked in full; new files (and, when the command forces or feeds its own list, ignored ones) only for secrets, since a
+        big dataset lying in the folder is common and this check runs on a guess."""
+        known, new = [], []
+        for args, into in ((["diff", "--cached", "--name-only", "-z", "--diff-filter=d"], known),
+                           (["diff", "--name-only", "-z", "--diff-filter=d"], known),
+                           (["ls-files", "-z", "-o", "--exclude-standard"], new),
+                           (["ls-files", "-z", "-o", "-i", "--exclude-standard"] if forced else None, new)):
+            if args:
+                rc, out, _ = run(["git", "-C", root] + args, timeout=60)
+                if rc == 0:
+                    into += nul_list(out)
+        self.screen(root, known)
+        self.screen(root, new, sizes=False)
 
-    def screen(self, root, paths):
-        hit = itlib.secret_problem(root, paths)
+    def screen(self, root, paths, sizes=True):
+        hit = itlib.secret_problem(root, paths, sizes)
         if hit:
             self.block(hit[0], hit[1], itlib.config(root)["it_contact"])
 
@@ -352,13 +455,24 @@ class Guard:
         self.seen_strict = self.seen_strict or strict
         if strict and any(r.dynamic for r in redirects):
             raise Unclear("chuyển hướng tới " + next(r.text for r in redirects if r.dynamic))
+        if strict:
+            for r in redirects:
+                if self.writes_git_dir(r.text, cwd, scratch_ok=True):
+                    self.block("git_dir", r.text)
         for w in words:
             if re.match(r"(?i)^(?:GIT|GH|GITHUB)_[A-Z0-9_]*=", w.text) or re.match(r"(?i)^(?:GIT|GH|GITHUB)_", w.text) and \
                     words[0].text.casefold() in ("export", "set", "declare", "typeset", "readonly", "local", "setx"):
                 raise Unclear("biến môi trường " + w.text.split("=")[0])
+        while words and words[0].text in KEYWORDS and not words[0].quoted_head:
+            words = words[1:]
+        if words and words[0].text in ("for", "select", "case"):
+            return cwd
         i = 0
         while i < len(words) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[i].text) and not words[i].quoted_head:
             i += 1
+        for w in words[:i] if strict else []:
+            if self.writes_git_dir(w.text.split("=", 1)[1], cwd, scratch_ok=False):
+                self.block("git_dir", w.text)
         argv = self.unwrap(words[i:])
         if not argv:
             return cwd
@@ -370,6 +484,14 @@ class Guard:
         if self.agent and name not in AGENT_HEADS and not self.launcher(name, argv, cwd) and \
                 not (name == "claude" and [w.text for w in argv[1:]] == ["--version"]):
             self.block("agent", " ".join(w.text for w in argv)[:120])
+        if strict and name not in READ_ONLY | {"git", "cd", "set-location", "sl", "chdir", "pushd", "popd"}:
+            here = git_dirs(cwd, cwd) if cwd else []
+            if here and not scratch(here):
+                self.block("git_dir", cwd)
+            for w in words[:i] + argv[1:]:
+                for t in {w.text, w.text.split("=", 1)[-1]}:
+                    if self.writes_git_dir(t, cwd, scratch_ok=name == "mkdir"):
+                        self.block("git_dir", w.text)
         if name in ("cd", "set-location", "sl", "chdir"):
             if len(argv) == 1:
                 return os.path.expanduser("~")
@@ -398,17 +520,34 @@ class Guard:
         if strict and (name in INTERPRETERS or re.match(r"^(python|pypy)[0-9.]*$", name)):
             self.interpreter(argv, cwd)
             return cwd
-        if strict and name == "find":
+        if name == "find":
             for j, w in enumerate(argv):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
                     self.inner(argv[j + 1:])
             return cwd
-        if strict and name == "xargs":
-            rest = [w for w in argv[1:] if not w.text.startswith("-")]
-            if rest:
-                self.inner(rest)
+        if name == "xargs":  # its options take values (-n 1, -I {}), so any sensitive word anywhere counts
+            for k in range(1, len(argv)):
+                if not argv[k].text.startswith("-"):
+                    self.inner(argv[k:k + 1])
             return cwd
         return cwd
+
+    def writes_git_dir(self, word, cwd, scratch_ok):
+        """A path word that lands in a .git folder (by name, case, 8.3 name, a link, or a glob); scratch_ok spares the agent's own
+        scratch folder there. Words that are no path (flags, plain text) resolve to no .git folder."""
+        if not word or word.startswith("-"):
+            return False
+        cands = [word]
+        if any(c in word for c in "*?["):
+            try:
+                cands = glob.glob(word if os.path.isabs(word) else os.path.join(cwd or "", word)) or [word]
+            except (OSError, ValueError, re.error):
+                return True
+        for c in cands:
+            hits = git_dirs(c, cwd)
+            if hits and not (scratch_ok and scratch(hits)) or git_config_file(c, cwd):
+                return True
+        return False
 
     def inner(self, argv):
         """A command another program runs with arguments it fills in (find -exec, xargs): sensitive ones are unclear."""
@@ -569,51 +708,70 @@ class Guard:
                 raise Unclear("git %s %s" % (s, w.text))
         if s == "lfs" and any(w.text.casefold() in ("push", "foreach", "run") for w in rest):
             raise Unclear("git " + s)
-        if s == "config":
-            keys = [w for w in rest if not w.text.startswith("-")]
-            reads = {"--get", "--get-all", "--list", "-l", "--get-regexp", "--show-origin", "--show-scope"}
-            if not any(w.text in reads for w in rest) and (not keys or keys[0].dynamic or
-                                                             keys[0].text.casefold() not in GIT_CONFIG_OK):
-                raise Unclear("git config")
+        if s == "config" and self.strict(cwd):
+            self.config(rest)
+        if s == "remote" and self.strict(cwd) and any(w.text.casefold().startswith("--mirror") for w in rest):
+            self.block("push_remote", " ".join(w.text for w in rest)[:80])
         if s in ("add", "stage", "commit"):
             self.stage(cwd, s, rest)
         if s == "push" and self.strict(cwd):
             self.push(rest, cwd)
         return shell_cwd
 
+    def config(self, args):
+        """`git config` reads pass; a write passes only for a key in GIT_CONFIG_OK, in the plain `git config [--global|--local]
+        <key> <value>` or `git config set <key> <value>` form. Anything else (another file, --add, --unset, a third word) blocks."""
+        texts = [w.text for w in args]
+        if any(w.dynamic for w in args):
+            raise Unclear("git config")
+        rest = [t for t in texts if t not in CONFIG_MODIFIERS and not t.startswith(("--type=", "--default="))]
+        if any(t in CONFIG_READS for t in rest) or rest[:1] in (["get"], ["list"]):
+            if not any(t in ("--add", "--replace-all", "--unset", "--unset-all", "-e", "--edit") or
+                       t.startswith(("--file", "-f", "--blob", "--system", "--worktree", "--rename", "--remove")) for t in rest):
+                return
+        if rest[:1] == ["set"]:
+            rest = rest[1:]
+        if len(rest) == 1 and not rest[0].startswith("-"):
+            return  # `git config <key>` reads it
+        if len(rest) != 2 or rest[0].startswith("-") or rest[1].startswith("-") or rest[0].casefold() not in GIT_CONFIG_OK:
+            self.block("config", ", ".join(sorted(GIT_CONFIG_OK)), ("git config " + " ".join(texts))[:80])
+
     def protected_branches(self, cwd):
-        b = self.cfg(cwd)["default_branch"]
-        if not b:
+        """The main branch of a marked repo is the marker's default_branch (required: no default, no push); main and master always.
+        Elsewhere (the agent in a repo without marker) origin/HEAD only adds to the list, never removes from it."""
+        cfg = self.cfg(cwd)
+        if cfg["marked"] and not cfg["default_branch"]:
+            self.block("no_default")
+        b = cfg["default_branch"]
+        if not cfg["marked"]:
             rc, out, _ = run(["git", "-C", cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])
             b = out.strip().split("/", 1)[-1] if rc == 0 else ""
         return {x.casefold() for x in (b, "main", "master") if x}
 
     def push(self, args, cwd):
+        """An allowlist: `git push [flags] <remote> <refspec>...`, each refspec a branch name or `src:dst` naming a branch that is
+        not the main branch, to a remote with no mirror or push mapping. The local git config never makes a push pass."""
         pos = []
         for w in args:
             if w.dynamic:
                 raise Unclear("git push " + w.text)
             if w.text.startswith("-"):
                 if w.text not in PUSH_FLAGS:
-                    self.block("force", w.text)
+                    t = w.text.split("=", 1)[0]
+                    forceful = t in ("--force", "--force-with-lease", "--force-if-includes", "--delete", "--all",
+                                     "--mirror", "--prune", "--tags", "--follow-tags") or re.match(r"^-[a-z]*[fd]", t)
+                    self.block("force" if forceful else "push_flag", w.text)
                 continue
             pos.append(w.text)
         if not cwd:
             raise Unclear("git push (thư mục không rõ)")
+        if len(pos) < 2:
+            self.block("push_plain", ("git push " + " ".join(pos)).strip())
+        remote, refspecs = pos[0], pos[1:]
         prot = self.protected_branches(cwd)
-        refspecs = pos[1:]
-        if not refspecs:
-            branch = self.git_out(cwd, ["symbolic-ref", "--short", "-q", "HEAD"])
-            if not branch or branch.casefold() in prot:
-                self.block("push_main", branch or "HEAD")
-            if self.git_out(cwd, ["config", "--get", "push.default"]).casefold() == "matching":
-                self.block("push_main", "push.default=matching")
-            if self.git_out(cwd, ["config", "--get-regexp", r"^remote\..*\.push$"]):
-                self.block("push_main", "remote.*.push")
-            up = self.git_out(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], ok_fail=True)
-            if up and up.split("/", 1)[-1].casefold() in prot:
-                self.block("push_main", up)
-            return
+        if BRANCH.match(remote) and (self.git_out(cwd, ["config", "--get", "remote.%s.mirror" % remote]) or
+                                     self.git_out(cwd, ["config", "--get-all", "remote.%s.push" % remote])):
+            self.block("push_remote", remote)
         for r in refspecs:
             if r.startswith("+") or "*" in r:
                 self.block("force", r)
@@ -622,11 +780,12 @@ class Guard:
                 self.block("force", r)
             if not sep:
                 dst = src
-            if dst in ("HEAD", "@") or not dst:
-                dst = self.git_out(cwd, ["symbolic-ref", "--short", "-q", "HEAD"])
-            d = re.sub(r"^refs/heads/", "", dst, flags=re.I).casefold()
-            if not d or d.split("/")[-1] in prot or d.startswith("refs/") and not d.startswith("refs/tags/"):
-                self.block("push_main", dst or "HEAD")
+            d = re.sub(r"^refs/heads/", "", dst, flags=re.I)
+            if d.casefold() in ("head", "@") or not BRANCH.match(d) or d.startswith(("refs/", "-")) or "//" in d or \
+                    d.endswith("/"):
+                self.block("push_plain", r)
+            if d.casefold() in prot or d.split("/")[-1].casefold() in prot:
+                self.block("push_main", dst)
 
     def git_out(self, cwd, args, ok_fail=False):
         rc, out, err = run(["git", "-C", cwd] + args)
@@ -706,7 +865,7 @@ class Guard:
         reviewers = itlib.logins(cfg)
         if hits and not itlib.it_approved(facts["reviews"], reviewers, facts["head"], facts["author"]):
             self.block("merge", facts["number"], ", ".join(hits[:5]),
-                       ", ".join("@" + r for r in reviewers) or self.say("it"))
+                       " (%s)" % ", ".join("@" + r for r in reviewers) if reviewers else "")
 
     def api(self, args):
         endpoint, fields, j = None, [], 0
@@ -897,7 +1056,7 @@ def main():
         return 0
     except Block as e:
         sys.stderr.write(g.say("head") + str(e) + "\n")
-        return 2
+        return BLOCK_EXIT
     except Exception:  # fail open on its own failure: it runs for everyone and must not stop unrelated work
         return 0
 

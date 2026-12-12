@@ -49,7 +49,7 @@ def fixture_json(*parts):
 def marker(**kw):
     """The marker IT's repo setup writes (references/contract.md), fictional organisation."""
     c = {"schema": 1, "it_reviewers": ["it-reviewer-1", "hoasen-demo/it"], "it_contact": "nhóm chat \"IT hỗ trợ\"",
-         "language": "vi", "extra_dangerous": ["agent-config/tools/**"]}
+         "language": "vi", "extra_dangerous": ["agent-config/tools/**"], "default_branch": "main"}
     c.update(kw)
     return c
 
