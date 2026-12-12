@@ -1,8 +1,0 @@
-{
-  "language": "vi",
-  "it_reviewers": ["it-reviewer-1", "it-reviewer-2"],
-  "it_team": "hoasen-demo/it",
-  "it_contact": "nhóm chat \"IT hỗ trợ\" hoặc anh chị trực IT",
-  "extra_dangerous_paths": ["agent-config/tools/**", "agent-config/mcp/**"],
-  "actions_runner": "ubuntu-latest"
-}

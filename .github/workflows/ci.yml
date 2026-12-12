@@ -22,6 +22,8 @@ jobs:
         run: npm install -g @anthropic-ai/claude-code@2.1.332
       - name: Validate the marketplace
         run: claude plugin validate .
+      - name: Validate the sapp-it-support plugin
+        run: claude plugin validate plugins/sapp-it-support
       - name: Validate the sapp-mod plugin and pin what it hooks and calls
         run: |
           claude plugin validate plugins/sapp-mod | tee validate.txt
@@ -31,3 +33,19 @@ jobs:
           test "$(grep -cF "./register.js hooks:" validate.txt)" = 1
           test "$calls" = '$.command.register, $.session.id (via whereAmI), $.session.root (via whereAmI), $.store.get (via isOff, pointToHelp, readStored, stored), $.store.set (via pointToHelp, spinnerCommand, switchTo, turnOff), $.theme.clear (via turnOff), $.theme.set (via apply), $.ui.close, $.ui.open (via showHelp), $.ui.resolve, $.ui.status, $.ui.toast (via pointToHelp), $.vcs.detect (via whereAmI)'
           test "$hooks" = 'session.start, command.run{command=sapp-theme}, command.run{command=sapp-spinner}, command.run{command=sapp-help}, ui.render{component=Pane} (default matcher key: plugin), ui.render{component=Backdrop}, ui.render{component=Spinner}'
+
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: sapp-it-support tests (unittest, standard library only); red when no test ran
+        shell: bash
+        run: |
+          python -m unittest discover -s plugins/sapp-it-support/test -t plugins/sapp-it-support/test -v 2>&1 | tee unittest.txt
+          grep -Eq '^Ran [1-9][0-9]* tests? in ' unittest.txt

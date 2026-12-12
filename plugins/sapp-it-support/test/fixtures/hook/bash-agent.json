@@ -1,0 +1,23 @@
+{
+ "session_id": "271a0287-7384-4cc4-998f-45c1e3edbe87",
+ "transcript_path": "/home/user/.claude/projects/-home-user-repo/SESSION.jsonl",
+ "cwd": "/home/user/repo",
+ "prompt_id": "d9e31c97-fc84-4cc3-9713-e7abb8279681",
+ "permission_mode": "default",
+ "agent_id": "ae93352ff6644e0e7",
+ "agent_type": "probe-agent",
+ "effort": {
+  "level": "high"
+ },
+ "model": "claude-opus-5-5",
+ "context_window": {
+  "context_window_size": 1000000
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "git -C /home/user/repo status --porcelain=v1",
+  "description": "Show working tree status"
+ },
+ "tool_use_id": "toolu_01VJhDhTHFvjcwkVGT6FFXcw"
+}

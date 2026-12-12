@@ -1,0 +1,630 @@
+"""The plugin's PreToolUse hook (hook.py, py.sh): its scope (only Bash commands naming git/gh/curl/wget), (a) secrets in every repo,
+(b) merge/push/GitHub-write verdicts only in a repo with the IT marker or for the it-support agent, and fail-open, on the real
+hook stdin and real gh output (fixtures/README.md)."""
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+
+import support
+import hook
+
+R = "hoasen-demo/sales-agents"
+URL = "https://github.com/%s/pull/52" % R
+H = support.HEAD
+PY_SH = os.path.join(support.SCRIPTS, "py.sh")
+HELPER = os.path.join(support.SCRIPTS, "helper.py")
+
+
+def payload(command, cwd, agent=None, tool="Bash"):
+    """The real PreToolUse stdin captured from Claude Code 2.1.345 (fixtures/hook): a main-session call, or a subagent call that
+    carries agent_id and agent_type."""
+    d = support.fixture_json("hook", "bash-agent.json" if agent else "bash.json")
+    d["tool_name"] = tool
+    d["tool_input"] = {"command": command, "description": "x"}
+    d["cwd"] = cwd
+    if agent:
+        d["agent_type"] = agent
+    return d
+
+
+class HookCase(support.RepoCase):
+    MARKED = True
+
+    def setUp(self):
+        super().setUp()
+        if self.MARKED:
+            self.install()
+
+    def decide(self, cmd, cwd=None, agent=None, tool="Bash"):
+        hook.Guard().decide(payload(cmd, cwd or self.repo, agent, tool))
+
+    def allowed(self, cmd, **kw):
+        try:
+            self.decide(cmd, **kw)
+        except hook.Block as e:
+            self.fail("blocked %r: %s" % (cmd, e))
+
+    def blocked(self, cmd, says=None, **kw):
+        with self.assertRaises(hook.Block, msg=cmd) as c:
+            self.decide(cmd, **kw)
+        if says:
+            self.assertIn(says, str(c.exception), cmd)
+        return str(c.exception)
+
+    def write(self, rel, text="x\n"):
+        p = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def pr(self, dangerous=False, approved=False, changed=None, head=H, selectors=("52",), repo_flag=False, path=None,
+           reviewer=None):
+        files = support.fixture_json("gh", "files.json")
+        if dangerous or path:
+            files[3] = dict(files[3], filename=path or ".claude/settings.json")
+        pull = support.fixture_json("gh", "pull.json")
+        pull["head"]["sha"] = head
+        if changed is not None:
+            pull["changed_files"] = changed
+        reviews = support.fixture_json("gh", "reviews-approved.json") if approved else []
+        if reviewer:
+            for r in reviews:
+                r["user"]["login"] = reviewer
+        view = json.dumps({"number": 52, "url": URL})
+        t = {"api repos/%s/pulls/52" % R: {"out": json.dumps(pull)},
+             "api --paginate repos/%s/pulls/52/files?per_page=100" % R: {"out": json.dumps(files)},
+             "api --paginate repos/%s/pulls/52/reviews?per_page=100" % R: {"out": json.dumps(reviews)}}
+        for s in selectors:
+            sel = [s] if s else []
+            t[" ".join(["pr", "view"] + sel + (["-R", R] if repo_flag else []) + ["--json", "number,url"])] = {"out": view}
+        self.gh(t)
+
+
+class Scope(HookCase):
+    """Commands that do not name git, gh, curl, wget or a web cmdlet are not this hook's business: they pass and start no git."""
+
+    def setUp(self):
+        super().setUp()
+        real = shutil.which("git")
+        self.git_log = os.path.join(self.tmp, "git-log.txt")
+        with open(os.path.join(self.bin, "git"), "w") as f:
+            f.write("#!/bin/sh\necho \"$*\" >> '%s'\nexec '%s' \"$@\"\n" % (self.git_log, real))
+        os.chmod(os.path.join(self.bin, "git"), 0o755)
+
+    def test_ordinary_work_passes_without_running_git(self):
+        self.write(".env", "TOKEN=ghp_" + "a" * 36 + "\n")
+        for cmd in ("npm install", "npm run build", "npm test", "python3 report.py", "python3 scripts/build_highlight.py",
+                    "ls -la", "cat .env", "node scripts/x.js", "rm -rf dist", "cp a b && mv b c", "echo $HOME",
+                    "bash deploy.sh", "make", "pytest -q", "cat .github/workflows/ci.yml", "echo digit > x.txt",
+                    "eval \"$(conda shell.bash hook)\"", "sed -i s/a/b/ notes.md", "pip install -r requirements.txt"):
+            self.allowed(cmd)
+        self.assertFalse(os.path.exists(self.git_log), open(self.git_log).read() if os.path.exists(self.git_log) else "")
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_other_tools_pass(self):
+        self.pr(dangerous=True)
+        for tool in ("Edit", "Write", "Read", "PowerShell", "mcp__github__merge_pull_request"):
+            self.allowed("gh pr merge 52 --match-head-commit " + H, tool=tool)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_the_real_edit_and_write_inputs_pass(self):
+        for name in ("edit.json", "write.json"):
+            d = support.fixture_json("hook", name)
+            d["cwd"] = self.repo
+            hook.Guard().decide(d)
+
+
+class MergeVerdicts(HookCase):
+    def test_a_normal_pr_merges(self):
+        self.pr()
+        self.allowed("gh pr merge 52 --squash --delete-branch --match-head-commit " + H)
+
+    def test_a_dangerous_pr_without_it_approval_is_blocked_and_names_it(self):
+        self.pr(dangerous=True)
+        msg = self.blocked("gh pr merge 52 --squash --match-head-commit " + H, says="PR #52")
+        self.assertIn(".claude/settings.json", msg)
+        self.assertIn("@it-reviewer-1", msg)
+        self.assertNotIn("@hoasen-demo/it", msg)
+
+    def test_a_dangerous_pr_with_it_approval_on_the_head_merges(self):
+        self.pr(dangerous=True, approved=True)
+        self.allowed("gh pr merge 52 --squash --match-head-commit " + H)
+
+    def test_an_approval_by_a_team_entry_name_does_not_count(self):
+        support.git(self.repo, "rm", "-q", ".vibemaestro/it-support.json")
+        support.git(self.repo, "commit", "-qm", "rm")
+        self.install(it_reviewers=["hoasen-demo/it"])
+        self.pr(dangerous=True, approved=True, reviewer="hoasen-demo/it")
+        self.blocked("gh pr merge 52 --match-head-commit " + H, says="PR #52")
+
+    def test_approval_on_an_older_head_does_not_count(self):
+        self.pr(dangerous=True, approved=True, head="a" * 40)
+        self.blocked("gh pr merge 52 --match-head-commit " + "a" * 40, says="PR #52")
+
+    def test_extra_dangerous_and_sdlc_deny_globs_are_dangerous(self):
+        self.pr(path="agent-config/tools/send.py")
+        self.blocked("gh pr merge 52 --match-head-commit " + H, says="agent-config/tools/send.py")
+        self.write(".vibemaestro/sdlc.json", json.dumps({"merge": {"deny_globs": ["reports/**"]}}))
+        self.pr(path="reports/weekly/run.py")
+        self.blocked("gh pr merge 52 --match-head-commit " + H, says="reports/weekly/run.py")
+
+    def test_an_unreadable_sdlc_json_blocks_the_merge(self):
+        self.write(".vibemaestro/sdlc.json", "{not json")
+        self.pr()
+        self.blocked("gh pr merge 52 --match-head-commit " + H, says="không kiểm được")
+        self.allowed("git status")
+
+    def test_merge_without_match_head_commit_is_blocked(self):
+        self.pr()
+        self.blocked("gh pr merge 52 --squash", says="--match-head-commit")
+
+    def test_a_head_that_moved_after_the_check_is_blocked(self):
+        self.pr()
+        self.blocked("gh pr merge 52 --match-head-commit " + "b" * 40, says="668d54b")
+
+    def test_a_pr_with_more_files_than_read_is_blocked(self):
+        self.pr(changed=3001)
+        self.blocked("gh pr merge 52 --match-head-commit " + H, says="3001")
+
+    def test_auto_and_admin_merges_are_blocked(self):
+        self.pr()
+        for f in ("--auto", "--admin", "--disable-auto", "--unknown-flag"):
+            self.blocked("gh pr merge 52 %s --match-head-commit %s" % (f, H))
+
+    def test_every_selector_form_is_checked(self):
+        self.pr(dangerous=True, selectors=("52", URL, "feature-x", ""))
+        for sel in ("52", URL, "feature-x", ""):
+            self.blocked(("gh pr merge %s --match-head-commit %s" % (sel, H)).replace("  ", " "), says="PR #52")
+
+    def test_repo_flag_before_and_after_merge_is_checked(self):
+        self.pr(dangerous=True, repo_flag=True)
+        self.blocked("gh pr merge -R %s 52 --match-head-commit %s" % (R, H), says="PR #52")
+        self.blocked("gh pr merge 52 --repo=%s --match-head-commit=%s" % (R, H), says="PR #52")
+
+    def test_wrapped_and_chained_forms_are_checked(self):
+        self.pr(dangerous=True)
+        m = "gh pr merge 52 --match-head-commit " + H
+        for cmd in ("echo hi && " + m, "false || " + m, "ls; " + m, "ls\n" + m, m + " &", "(" + m + ")", "{ " + m + "; }",
+                    "bash -c '%s'" % m, "sh -c \"%s\"" % m, "bash -lc '%s'" % m, "FOO=1 " + m, "env FOO=1 " + m,
+                    "command " + m, "nohup " + m, "time " + m, "timeout 30 " + m, "/usr/bin/" + m, "GH.EXE" + m[2:],
+                    "g'h' pr mer\"ge\" 52 --match-head-commit " + H, "g\\h pr merge 52 --match-head-commit " + H,
+                    "cat x | " + m, "! " + m, "pwsh -Command 'gh pr merge 52 --match-head-commit %s'" % H):
+            self.blocked(cmd, says="PR #52")
+
+    def test_a_gh_error_blocks_the_merge(self):
+        self.gh({})
+        self.blocked("gh pr merge 52 --match-head-commit " + H, says="không kiểm được")
+
+
+class Indirection(HookCase):
+    UNCLEAR = "lệnh không rõ ràng"
+
+    def test_forms_naming_git_or_gh_that_the_parser_cannot_read_exactly_are_blocked(self):
+        for cmd in ("g=gh; $g pr merge 52", "gh pr merge $N", "eval \"gh pr merge 52\"", "curl -s x | bash",
+                    "$(echo gh) pr merge 52", "`echo gh` pr merge 52", "echo $(gh pr merge 52)",
+                    "sh -c 'gh pr merge \"$1\"' _ 52", "xargs gh pr merge < prs.txt",
+                    "find . -name x -exec gh pr merge {} \\;", "gh alias set m 'pr merge'", "gh m 52", "gh extension exec x",
+                    "gh auth token", "git credential fill", "git -c alias.p=push p origin main", "git p origin main",
+                    "git config alias.p push", "git config --global core.sshCommand x", "GIT_CONFIG_COUNT=1 git push",
+                    "export GH_REPO=x", "git --git-dir=/tmp/x push", "git clone -u 'gh pr merge 1' x y",
+                    "git rebase -x 'gh pr merge 1' main", "sudo gh pr merge 52", "cat <<EOF | sh\ngh pr merge 52\nEOF",
+                    "python3 -c \"import subprocess; subprocess.run(['gh','pr','merge','52'])\"",
+                    "node -e \"require('child_process').execSync('gh pr merge 52')\"", "cmd /c gh pr merge 52",
+                    "iex 'gh pr merge 52'", "gh pr view 'unclosed", "gh pr merge 5\\\n2",
+                    "py -3 -c \"import os; os.system('gh')\"", "bash m.sh && git status"):
+            self.blocked(cmd, says=self.UNCLEAR)
+
+    def test_known_limit_forms_that_never_name_git_or_gh_pass(self):
+        """Layer 1 looks only at commands naming git/gh/curl/wget (brief item 4c); the repo's own guard (layer 2) reads these."""
+        with open(os.path.join(self.repo, "m.sh"), "w") as f:
+            f.write("gh pr merge 52 --match-head-commit %s\n" % H)
+        for cmd in ("$g pr merge 52", "${G} pr merge", "source ./m.sh", "bash m.sh", "g{h,} pr merge 52",
+                    "echo Z2ggcHIgbWVyZ2U= | base64 -d | sh", "python3 m.py"):
+            self.allowed(cmd)
+
+    def test_the_default_heredoc_commit_is_unclear_and_points_to_it_support(self):
+        msg = self.blocked("git commit -m \"$(cat <<'EOF'\nThêm báo cáo\nEOF\n)\"", says=self.UNCLEAR)
+        self.assertIn("nhờ it-support lưu việc", msg)
+
+    def test_plain_commits_pass(self):
+        self.write("notes.md")
+        support.git(self.repo, "add", "notes.md")
+        self.write("msg.txt", "Thêm ghi chú\n")
+        self.allowed("git commit -m \"Thêm ghi chú tuần\"")
+        self.allowed("git commit -F msg.txt")
+
+    def test_a_script_file_named_with_git_is_read_and_its_commands_checked(self):
+        self.pr(dangerous=True)
+        with open(os.path.join(self.repo, "m.sh"), "w") as f:
+            f.write("echo start\ngh pr merge 52 --match-head-commit %s\n" % H)
+        self.blocked("bash m.sh && git status", says="PR #52")
+
+    def test_ordinary_git_commands_pass(self):
+        for cmd in ("git status", "git add -A && git commit -m \"Thêm báo cáo tuần\"", "git log --oneline -5", "gh pr view 52",
+                    "gh pr list --state open", "gh pr create --title x --body y", "gh pr checks 52", "gh api repos/x/y/pulls/52",
+                    "gh api graphql -f query='query { viewer { login } }'", "git diff origin/main...HEAD", "git fetch origin",
+                    "git merge origin/main", "git switch -c work/x origin/main", "cd docs; git status",
+                    "git config user.email a@example.invalid", "curl -s https://example.org/data.csv -o data.csv",
+                    "wget https://example.org/a.zip"):
+            self.allowed(cmd)
+
+
+class GithubWrites(HookCase):
+    def test_api_and_web_writes_are_blocked(self):
+        for cmd in ("gh api -X PUT repos/%s/pulls/52/merge" % R, "gh api --method=PATCH repos/%s/git/refs/heads/main" % R,
+                    "gh api repos/%s/pulls/52/merge -f merge_method=squash" % R, "gh api repos/%s/merges -F base=main" % R,
+                    "gh api repos/%s/contents/x --input body.json" % R,
+                    "gh api graphql -f query='mutation { mergePullRequest(input:{}) { clientMutationId } }'",
+                    "gh api graphql -F query=@q.graphql", "gh api -XPUT repos/x/y/pulls/1/merge",
+                    "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/%s/pulls/52/merge" % R,
+                    "wget --method=PUT https://api.github.com/x", "curl -K cfg.txt",
+                    "Invoke-RestMethod -Method Put https://api.github.com/x"):
+            self.blocked(cmd)
+
+
+class Pushes(HookCase):
+    def setUp(self):
+        super().setUp()
+        support.git(self.repo, "switch", "-q", "-c", "feature")
+
+    def test_push_to_main_in_every_spelling_is_blocked(self):
+        for cmd in ("git push origin main", "git push origin HEAD:main", "git push origin HEAD:refs/heads/main",
+                    "git push origin feature:main", "git push origin MAIN", "git push origin master",
+                    "git push https://github.com/%s.git HEAD:main" % R, "git -C %s push origin main" % self.repo,
+                    "git push origin :feature", "git push origin 'refs/heads/*:refs/heads/*'", "git push --all origin",
+                    "git push --mirror origin", "git push --delete origin feature", "git push -d origin feature",
+                    "git push --prune origin", "git push --repo=origin", "git push -o ci.skip origin feature",
+                    "git push --receive-pack=x origin feature"):
+            self.blocked(cmd)
+
+    def test_force_in_every_spelling_is_blocked(self):
+        for cmd in ("git push --force origin feature", "git push -f origin feature", "git push origin +feature",
+                    "git push --force-with-lease origin feature", "git push --force-if-includes origin feature",
+                    "git push -uf origin feature"):
+            self.blocked(cmd)
+
+    def test_pushing_the_work_branch_passes(self):
+        self.allowed("git push origin feature")
+        self.allowed("git push -u origin feature")
+        self.allowed("git push -u origin HEAD:refs/heads/feature")
+        self.allowed("git push")
+
+    def test_a_bare_push_on_main_is_blocked(self):
+        support.git(self.repo, "switch", "-q", "main")
+        self.blocked("git push", says="main")
+        self.blocked("git push origin", says="main")
+        self.blocked("git push origin HEAD", says="main")
+
+    def test_the_markers_default_branch_is_protected(self):
+        self.write(".vibemaestro/it-support.json", json.dumps(support.marker(default_branch="develop")))
+        self.blocked("git push origin feature:develop", says="develop")
+        self.blocked("git push origin feature:main", says="main")
+
+    def test_a_bare_push_from_a_branch_tracking_main_is_blocked(self):
+        support.git(self.repo, "branch", "-q", "--set-upstream-to=origin/main")
+        self.blocked("git push", says="origin/main")
+
+    def test_push_default_matching_or_a_configured_push_refspec_is_blocked(self):
+        support.git(self.repo, "config", "push.default", "matching")
+        self.blocked("git push", says="matching")
+        support.git(self.repo, "config", "--unset", "push.default")
+        support.git(self.repo, "config", "remote.origin.push", "refs/heads/*:refs/heads/*")
+        self.blocked("git push origin", says="remote.*.push")
+
+    def test_a_bare_push_after_cd_reads_the_new_folder(self):
+        support.git(self.repo, "switch", "-q", "main")
+        self.blocked("cd %s && git push" % self.repo, cwd=self.tmp, says="main")
+
+    def test_a_detached_head_push_is_blocked(self):
+        support.git(self.repo, "switch", "-q", "--detach")
+        self.blocked("git push origin HEAD")
+
+
+class Unmarked(HookCase):
+    """No marker: (b) is off, only (a) runs. The same commands HookCase blocks in a marked repo pass here."""
+    MARKED = False
+
+    def test_merge_push_and_api_writes_pass(self):
+        self.pr(dangerous=True)
+        for cmd in ("gh pr merge 52 --match-head-commit " + H, "gh pr merge 52 --admin", "git push origin main",
+                    "git push --force origin main", "gh api -X PUT repos/%s/pulls/52/merge" % R, "eval \"gh pr merge 52\"",
+                    "git commit -m \"$(cat <<'EOF'\nThêm báo cáo\nEOF\n)\"", "curl -X PUT https://api.github.com/x"):
+            self.allowed(cmd)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_a_cd_into_a_marked_repo_turns_b_on(self):
+        other = os.path.join(self.tmp, "other")
+        subprocess.run(["git", "clone", "-q", self.origin, other], check=True, capture_output=True)
+        os.makedirs(os.path.join(other, ".vibemaestro"))
+        with open(os.path.join(other, ".vibemaestro", "it-support.json"), "w") as f:
+            json.dump(support.marker(), f)
+        self.blocked("cd %s && git push origin main" % other, says="nhánh chính")
+        self.blocked("git -C %s push origin main" % other, says="nhánh chính")
+
+
+class Markers(HookCase):
+    MARKED = False
+
+    def test_a_broken_marker_still_turns_b_on_with_safe_defaults(self):
+        for raw in ("{not json", "[]", json.dumps({"schema": 2, "it_reviewers": ["it-reviewer-1"]}),
+                    json.dumps({"schema": 1, "it_reviewers": "it-reviewer-1", "language": "fr"})):
+            os.makedirs(os.path.join(self.repo, ".vibemaestro"), exist_ok=True)
+            with open(os.path.join(self.repo, ".vibemaestro", "it-support.json"), "w") as f:
+                f.write(raw)
+            self.blocked("git push origin main", says="nhánh chính")
+            self.pr(dangerous=True, approved=True)
+            self.blocked("gh pr merge 52 --match-head-commit " + H, says="(IT)")  # no reviewer counts
+
+    def test_an_english_marker_blocks_in_english(self):
+        self.install(language="en")
+        self.blocked("git push origin main", says="no direct push to the main branch")
+
+
+class Secrets(HookCase):
+    """(a) in a repo without the marker: the hook runs real git on a real repo."""
+    MARKED = False
+    TOKENS = ("ghp_" + "A1b2" * 9, "github_pat_" + "x" * 50, "sk-" + "Ab3" * 10, "sk-proj-" + "Q" * 30,
+              "AKIA" + "ABCDEFGHIJKLMNOP", "xoxb-" + "1234567890-abc", "-----BEGIN RSA PRIVATE KEY-----")
+
+    def test_staging_a_secret_named_file_is_blocked_in_every_spelling(self):
+        self.write(".env", "DB=1\n")
+        git = shutil.which("git")
+        for cmd in ("git add .env", "git add .", "git add -A", "git add --all", "git stage .", "g'i't add .",
+                    git + " add .", "env X=1 git add .", "bash -c \"git add .\"", "git -C %s add ." % self.repo,
+                    "ls && git add . && git commit -m x", "cd sub; git add ..".replace("sub", self.repo)):
+            self.blocked(cmd, says=".env")
+
+    def test_secret_names(self):
+        for name in (".ENV", ".env.production", "keys/id_rsa", "deploy.pem", "certs/server.key", "credentials.json",
+                     "service-account-prod.json", "thư mục/.env.local"):
+            p = self.write(name)
+            self.blocked("git add -A", says=name)
+            os.remove(p)
+        for name in (".env.example", ".env.sample", ".env.template", "environment.md", "keyboard.txt"):
+            self.write(name)
+        self.allowed("git add -A")
+
+    def test_secret_contents(self):
+        for tok in self.TOKENS:
+            p = self.write("báo cáo tuần.md", "ghi chú\n" + tok + "\n")
+            self.blocked("git add \"báo cáo tuần.md\"", says="báo cáo tuần.md")
+            os.remove(p)
+        self.write("notes.md", "task-1234567890123456789012345 sk-short ghp_short AKIA123\n")
+        self.allowed("git add notes.md")
+
+    def test_a_big_file_is_blocked(self):
+        p = os.path.join(self.repo, "video.mp4")
+        with open(p, "wb") as f:
+            f.truncate(51 * 1024 * 1024)
+        self.blocked("git add video.mp4", says="50 MB")
+        with open(p, "wb") as f:
+            f.truncate(49 * 1024 * 1024)
+        self.allowed("git add video.mp4")
+
+    def test_only_what_the_command_stages_counts(self):
+        self.write(".env", "X=1\n")
+        self.write("report.md")
+        self.allowed("git add report.md")
+        self.write(".gitignore", ".env\n")
+        self.allowed("git add .")
+        self.blocked("git add -f .env", says=".env")
+
+    def test_commit_checks_the_staged_files(self):
+        self.write("keys/id_ed25519")
+        support.git(self.repo, "add", "-f", "keys/id_ed25519")
+        self.blocked("git commit -m \"Thêm khoá\"", says="id_ed25519")
+
+    def test_commit_all_checks_tracked_changes(self):
+        self.write("config.txt", "ok\n")
+        support.git(self.repo, "add", "config.txt")
+        support.git(self.repo, "commit", "-qm", "c")
+        self.write("config.txt", "token " + self.TOKENS[0] + "\n")
+        self.allowed("git commit -m x")
+        for cmd in ("git commit -am x", "git commit -a -m x", "git commit --all -m x", "git commit -m x config.txt",
+                    "git commit -m x -- config.txt", "git commit -i -m x config.txt"):
+            self.blocked(cmd, says="config.txt")
+
+    def test_an_unreadable_commit_command_checks_every_file_a_commit_could_take(self):
+        heredoc = "git commit -m \"$(cat <<'EOF'\nThêm báo cáo\nEOF\n)\""
+        self.write("report.md")
+        support.git(self.repo, "add", "report.md")
+        self.allowed(heredoc)
+        self.write(".env", "X=1\n")
+        self.blocked(heredoc, says=".env")
+        self.blocked("eval \"git add .\"", says=".env")
+
+    def test_the_marked_repo_also_checks_secrets(self):
+        self.install()
+        self.write("x/.env")
+        self.blocked("git add x", says="x/.env")
+
+
+class AgentRules(HookCase):
+    MARKED = False
+    NAMES = ("sapp-it-support:it-support", "it-support")
+
+    def test_the_agent_runs_git_gh_the_helper_and_reads(self):
+        helper = "sh %s helper.py info --root %s" % (PY_SH, self.repo)
+        for name in self.NAMES:
+            for cmd in ("git status --porcelain=v1 -z --untracked-files=all > .git/s", "gh pr view 52", helper,
+                        "python3 -I %s info --root ." % HELPER, "mkdir -p .git/sapp-it-support", "cd %s" % self.repo,
+                        "claude --version", "ls ~/.claude/plugins/cache/sapp/sapp-it-support/*/scripts/py.sh",
+                        "git push -u origin work/x", "gh pr checks work/x --json name,bucket > .git/c.json 2>&1"):
+                self.allowed(cmd, agent=name)
+
+    def test_anything_else_is_blocked_for_the_agent(self):
+        for name in self.NAMES:
+            for cmd in ("rm -rf x", "npm test", "python3 x.py", "sh other.sh", "curl https://example.org",
+                        "sh %s hook.py" % PY_SH, "git status; rm -rf x", "claude -p hi", "$(echo git) status"):
+                self.blocked(cmd, agent=name)
+
+    def test_b_applies_to_the_agent_in_an_unmarked_repo(self):
+        support.git(self.repo, "switch", "-q", "-c", "feature")
+        self.blocked("git push origin main", agent="it-support", says="nhánh chính")
+        self.blocked("git push --force origin feature", agent="it-support")
+        self.blocked("gh api -X POST repos/x/y/issues", agent="it-support")
+        self.pr(dangerous=True)
+        self.blocked("gh pr merge 52 --match-head-commit " + H, agent="it-support", says="không bao giờ merge")
+
+    def test_the_agent_never_merges_a_dangerous_pr_even_when_it_approved(self):
+        self.install()
+        self.pr(dangerous=True, approved=True)
+        self.allowed("gh pr merge 52 --match-head-commit " + H)  # the main session may, IT approved
+        self.blocked("gh pr merge 52 --match-head-commit " + H, agent="sapp-it-support:it-support", says="không bao giờ merge")
+        self.pr()
+        self.allowed("gh pr merge 52 --squash --delete-branch --match-head-commit " + H, agent="sapp-it-support:it-support")
+
+    def test_other_agents_are_not_held_to_the_list(self):
+        for name in ("writer", "probe-agent", "other:it-support"):
+            self.allowed("rm -rf x", agent=name)
+            self.allowed("git push origin main", agent=name)
+
+
+class FailOpen(HookCase):
+    def cli(self, stdin):
+        return subprocess.run([sys.executable, "-I", os.path.join(support.SCRIPTS, "hook.py")], input=stdin,
+                              capture_output=True)
+
+    def test_the_real_inputs_pass(self):
+        for name in ("bash.json", "bash-agent.json", "edit.json", "write.json"):
+            d = support.fixture_json("hook", name)
+            d["cwd"] = self.repo
+            p = self.cli(json.dumps(d).encode())
+            self.assertEqual(p.returncode, 0, (name, p.stderr.decode()))
+
+    def test_bad_input_passes(self):
+        d = payload("git push origin main", self.repo)
+        bad = [b"", b"not json", b"[]", b"null", b"\xff\xfe", json.dumps({"tool_name": "Bash"}).encode(),
+               json.dumps(dict(d, tool_input={"command": 5})).encode(), json.dumps(dict(d, tool_input="git push")).encode(),
+               json.dumps(dict(d, tool_name=None)).encode(), json.dumps(dict(d, cwd="relative/dir")).encode(),
+               json.dumps(dict(d, cwd=os.path.join(self.tmp, "gone"))).encode(),
+               json.dumps(dict(d, agent_type=["it-support"])).encode()]
+        for b in bad:
+            p = self.cli(b)
+            self.assertEqual((p.returncode, p.stderr), (0, b""), b)
+
+    def test_a_crash_inside_the_hook_passes(self):
+        g = hook.Guard()
+        g.shell = None  # any internal error
+        with self.assertRaises(TypeError):
+            g.decide(payload("git push origin main", self.repo))
+        code = ("import sys, hook; hook.Guard.shell = None; "
+                "sys.stdin = open(sys.argv[1]); sys.exit(hook.main())")
+        p_in = os.path.join(self.tmp, "in.json")
+        with open(p_in, "w") as f:
+            json.dump(payload("git push origin main", self.repo), f)
+        p = subprocess.run([sys.executable, "-c", code.replace("open(sys.argv[1])", "open(sys.argv[1], 'rb')"), p_in],
+                           cwd=support.SCRIPTS, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+
+    def test_a_block_exits_2_with_the_reason(self):
+        p = self.cli(json.dumps(payload("git push origin main", self.repo)).encode())
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("Bị rào của IT chặn: không đẩy thẳng lên nhánh chính", p.stderr.decode())
+
+
+class Launcher(HookCase):
+    MARKED = False
+
+    def sh(self, path_dirs, *args, stdin=b""):
+        env = dict(os.environ, PATH=os.pathsep.join(path_dirs))
+        return subprocess.run(["/bin/sh", PY_SH] + list(args), input=stdin, capture_output=True, env=env)
+
+    def fake(self, name, body):
+        d = os.path.join(self.tmp, "fakes-" + name)
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(p, 0o755)
+        return d
+
+    def tools(self):
+        d = os.path.join(self.tmp, "tools")
+        os.makedirs(d, exist_ok=True)
+        for t in ("git", "dirname", "cat", "tr", "grep", "sed"):
+            src = shutil.which(t)
+            if not os.path.exists(os.path.join(d, t)):
+                os.symlink(src, os.path.join(d, t))
+        return d
+
+    def real_python(self):
+        return os.path.dirname(sys.executable)
+
+    def secret_stdin(self):
+        self.write(".env")
+        return json.dumps(payload("git add .env", self.repo)).encode()
+
+    def test_a_block_comes_through_as_exit_2(self):
+        p = self.sh([self.real_python(), self.tools()], "hook.py", stdin=self.secret_stdin())
+        self.assertEqual(p.returncode, 2, p.stderr.decode())
+        self.assertIn(".env", p.stderr.decode())
+
+    def test_no_python_at_all_passes(self):
+        p = self.sh([self.tools()], "hook.py", stdin=self.secret_stdin())
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+
+    def test_a_command_without_git_words_starts_no_python(self):
+        log = os.path.join(self.tmp, "py-log")
+        spy = self.fake("python3", "echo \"$*\" >> '%s'; exec '%s' \"$@\"" % (log, sys.executable))
+        for cmd in ("npm test", "ls -la", "python3 report.py", "echo \"done\" > level.txt"):
+            for indent in (None, 1):
+                p = self.sh([spy, self.tools()], "hook.py", stdin=json.dumps(payload(cmd, self.repo), indent=indent).encode())
+                self.assertEqual(p.returncode, 0)
+        self.assertFalse(os.path.exists(log))
+        self.write(".env")
+        for cmd in ("git add .env", "g\"i\"t add .env", "g\\it add .env"):
+            for indent in (None, 1):
+                d = json.dumps(payload(cmd, self.repo), indent=indent).encode()
+                self.assertEqual(self.sh([spy, self.tools()], "hook.py", stdin=d).returncode, 2, cmd)
+        self.assertTrue(os.path.exists(log))
+
+    def test_a_missing_filter_tool_still_runs_the_hook(self):
+        d = os.path.join(self.tmp, "no-sed")
+        os.makedirs(d)
+        for t in ("git", "dirname", "cat", "tr", "grep"):
+            os.symlink(shutil.which(t), os.path.join(d, t))
+        p = self.sh([self.real_python(), d], "hook.py", stdin=self.secret_stdin())
+        self.assertEqual(p.returncode, 2, p.stderr.decode())
+
+    def test_a_store_stub_python3_is_skipped_for_py_dash_3(self):
+        stub = self.fake("python3", 'echo "Python was not found; run without arguments to install from the Microsoft Store"; '
+                                    "exit 9009")
+        py = self.fake("py", 'if [ "$1" = -3 ]; then shift; fi; exec %s "$@"' % sys.executable)
+        p = self.sh([stub, py, self.tools()], "hook.py", stdin=self.secret_stdin())
+        self.assertEqual(p.returncode, 2, p.stderr.decode())
+
+    def test_a_python_older_than_3_9_is_skipped(self):
+        old = self.fake("python3", 'case "$*" in *version_info*) exit 1;; esac; exit 2')
+        p = self.sh([old, self.tools()], "hook.py", stdin=self.secret_stdin())
+        self.assertEqual(p.returncode, 0)
+
+    def test_a_hook_that_crashes_passes(self):
+        crash = self.fake("python3", 'case "$*" in *version_info*) exit 0;; esac; exit 1')
+        p = self.sh([crash, self.tools()], "hook.py", stdin=self.secret_stdin())
+        self.assertEqual(p.returncode, 0)
+
+    def test_the_helper_without_python_says_so(self):
+        p = self.sh([self.tools()], "helper.py", "info", "--root", self.repo)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("Python 3.9", p.stderr.decode())
+
+    def test_an_unknown_script_name_is_refused(self):
+        self.assertEqual(self.sh([self.real_python(), self.tools()], "flag_push.py").returncode, 64)
+        self.assertEqual(self.sh([self.real_python(), self.tools()], "../x.py").returncode, 64)
+
+
+class DryRunFixture(unittest.TestCase):
+    def test_the_real_dry_run_output_is_read(self):
+        out = support.fixture("git", "add-dry-run.txt")
+        self.assertEqual(hook.dry_run_paths(out), ["sub dir/báo cáo.txt", "top.txt", "we\"ird.txt"])
+        self.assertIsNone(hook.dry_run_paths(out + "warning: something else\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

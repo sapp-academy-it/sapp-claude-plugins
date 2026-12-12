@@ -8,6 +8,11 @@
       "name": "sapp-mod",
       "source": "./plugins/sapp-mod",
       "description": "Bộ giao diện SAPP cho Claude Code: bốn giao diện đổi được bằng /sapp-theme (lớp học ACCA, phòng Marketing, phòng IT, chấm vàng), dòng credit và chữ khi Claude đang xử lý"
+    },
+    {
+      "name": "sapp-it-support",
+      "source": "./plugins/sapp-it-support",
+      "description": "Hỗ trợ Git và GitHub cho mọi nhân viên SAPP: agent it-support lưu việc, gửi PR, merge PR thường và chuyển PR cần IT duyệt cho IT; luật đóng góp và an toàn dữ liệu; chặn lưu mật khẩu, khoá, file quá lớn"
     }
   ],
   "metadata": {

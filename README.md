@@ -1,6 +1,6 @@
 # sapp-claude-plugins
 
-Kho plugin Claude Code của SAPP Academy. Kho này là một marketplace tên `sapp`, hiện có một plugin là `sapp-mod`.
+Kho plugin Claude Code của SAPP Academy. Kho này là một marketplace tên `sapp`, có hai plugin: `sapp-mod` (giao diện) và `sapp-it-support` (hỗ trợ Git và GitHub).
 
 Tạo bởi SAPP IT Department, © 2026.
 
@@ -44,6 +44,38 @@ Cần Claude Code từ **2.1.330** trở lên.
 
 Lựa chọn giao diện, kể cả việc bật hoặc tắt, được lưu và dùng lại ở các phiên sau. `/sapp-help` không tốn lượt nào của Claude.
 
+## sapp-it-support
+
+`sapp-it-support` giúp mọi nhân viên SAPP làm việc với Git và GitHub mà không cần học Git: chỉ cần nói với Claude.
+
+Cho nhân viên:
+
+- **Agent `it-support`** làm hết phần Git bằng lời thường: "lưu việc giúp tôi", "gửi lên", "kiểm tra và merge", "tôi muốn làm việc khác trong lúc chờ IT", "cập nhật với nhánh chính", "kiểm tra lỗi". PR thường được merge sau khi các bước kiểm tự động qua. PR chạm phần cấu hình (`.claude`, `hooks`, `.github`, cài đặt, quyền) được gắn nhãn `can-it-duyet`, IT được gọi tên trong PR, và agent không bao giờ tự merge PR đó.
+- **Skill `sapp-github-guide`**: luật đóng góp tối thiểu, luật an toàn dữ liệu (không lưu mật khẩu, dữ liệu khách hàng, dữ liệu cá nhân; không chép email hay số điện thoại khách từ HubSpot ra file), Git giải thích đơn giản, tổ chức GitHub `sapp-academy-ai` của các repo phòng ban, và tin nhắn mẫu xin IT thêm vào tổ chức.
+
+Hook của plugin xét lệnh trước khi Claude chạy:
+
+| | Ở đâu | Chặn gì |
+| :--- | :--- | :--- |
+| Lưu file nguy hiểm | mọi repo | `git add`, `git commit` đưa vào bản lưu một file trông như mật khẩu, khoá hay token (`.env`, khoá riêng, `ghp_…`, `github_pat_…`, `sk-…`, `AKIA…`, `xox?-…`) hay file lớn hơn 50 MB |
+| Merge và đẩy nguy hiểm | chỉ repo IT đã cài (có file `.vibemaestro/it-support.json`), và mọi lệnh của agent `it-support` | merge PR chạm vùng cần IT duyệt khi chưa có người duyệt IT Approve trên bản mới nhất; đẩy thẳng lên nhánh chính; đẩy ép; ghi lên GitHub bằng `gh api`, `curl`, `wget`; lệnh gián tiếp nhắc git hay gh mà hook không đọc rõ được |
+
+Hook **không bao giờ** chặn:
+
+- lệnh không nhắc `git`, `gh`, `curl`, `wget` hay lệnh web (chạy `npm`, script Python, xem hay sửa file…): đi qua ngay;
+- khi chính hook gặp lỗi: máy không có Python 3.9 trở lên, không có `sh`, hook quá thời gian hay hỏng. Lệnh vẫn chạy, máy không bị khoá. Lớp chặn chặt (chặn cả khi lỗi) là hook riêng IT cài vào từng repo phòng ban.
+
+Giới hạn:
+
+- Nút Merge trên trang GitHub không bị chặn: tổ chức của các repo phòng ban dùng gói Free, không có luật bảo vệ nhánh.
+- Chat trên claude.ai không có hook: các chặn trên chỉ có trong Claude Code.
+- Hook đọc chữ của lệnh. Một chương trình Claude tự viết rồi chạy qua nhiều tầng vẫn dùng được token GitHub trên máy.
+- Trên Windows, hook xét tool Bash (chạy qua Git Bash), không xét tool PowerShell riêng.
+- Trong repo IT đã cài, lệnh lưu viết kiểu `git commit -m "$(…)"` bị coi là không rõ: nói "nhờ it-support lưu việc".
+- Hook dựa vào thư mục lệnh chạy: `gh … -R <repo>` gọi từ một thư mục khác không được xét như repo đó.
+
+Hợp đồng giữa plugin và bộ cài của IT (file dấu, vùng cần IT duyệt): [`plugins/sapp-it-support/references/contract.md`](plugins/sapp-it-support/references/contract.md).
+
 ## Cài cho một người
 
 Trong Claude Code:
@@ -51,9 +83,10 @@ Trong Claude Code:
 ```text
 /plugin marketplace add sapp-academy-it/sapp-claude-plugins
 /plugin install sapp-mod@sapp
+/plugin install sapp-it-support@sapp
 ```
 
-Cập nhật: `claude plugin update sapp-mod@sapp`, rồi khởi động lại Claude Code.
+Cập nhật: `claude plugin update sapp-mod@sapp` (và `sapp-it-support@sapp`), rồi khởi động lại Claude Code.
 
 ## Cài cho cả tổ chức
 
@@ -70,7 +103,7 @@ Quản trị viên (gói Team hoặc Enterprise, vai trò Owner) dán đoạn sa
       }
     }
   },
-  "enabledPlugins": { "sapp-mod@sapp": true },
+  "enabledPlugins": { "sapp-mod@sapp": true, "sapp-it-support@sapp": true },
   "appendPlugins": ["sapp-mod@sapp"],
   "requiredMinimumVersion": "2.1.330"
 }
@@ -80,7 +113,8 @@ Quản trị viên (gói Team hoặc Enterprise, vai trò Owner) dán đoạn sa
 - `appendPlugins` làm `sapp-mod` thành mod của tổ chức, và phải đi cùng hai khóa `extraKnownMarketplaces` và `enabledPlugins` ở trên.
 - `requiredMinimumVersion` là tùy chọn và ảnh hưởng cả tổ chức: mọi máy nhận cài đặt này mà chạy Claude Code cũ hơn 2.1.330 sẽ không mở được Claude Code (không riêng `sapp-mod`). Cập nhật các máy trước rồi mới bật.
 - Kiểm trên máy thành viên: `/plugin` hiện `sapp-mod` kèm số phiên bản, và `/sapp-theme` chạy được.
-- Tắt: đổi thành `"sapp-mod@sapp": false`.
+- `"sapp-it-support@sapp": true` trong `enabledPlugins` cài `sapp-it-support` cho mọi thành viên (agent, skill và hook); nó không cần `appendPlugins`. Kiểm trên máy thành viên: `/plugin` hiện `sapp-it-support` kèm số phiên bản.
+- Tắt: đổi thành `"sapp-mod@sapp": false` (hay `"sapp-it-support@sapp": false`).
 
 ## Khi sapp-mod không hiện
 
@@ -107,6 +141,7 @@ Mở một issue tại https://github.com/sapp-academy-it/sapp-claude-plugins/is
 
 ```text
 npm test                    # node --test, không cần mạng
+python3 -m unittest discover -s plugins/sapp-it-support/test -t plugins/sapp-it-support/test   # test của sapp-it-support
 npm run build:scene         # sinh lại các cảnh pixel từ sprite
 npm run build:guide         # chép SKILL.md vào hooks/guide.js (sửa SKILL.md xong phải chạy)
 npm run preview             # dựng lại preview.png

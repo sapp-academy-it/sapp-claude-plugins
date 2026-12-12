@@ -1,0 +1,16 @@
+{
+  "language": "vi",
+  "merge": {
+    "deny_globs": [
+      ".claude/**",
+      "**/.claude/**",
+      ".claude-plugin/**",
+      "**/.claude-plugin/**",
+      ".github/**",
+      ".vibemaestro/**",
+      "**/hooks/**",
+      "**/CODEOWNERS"
+    ],
+    "required_checks": ["test", "python (3.9)", "python (3.13)"]
+  }
+}
