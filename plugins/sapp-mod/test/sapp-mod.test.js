@@ -420,7 +420,7 @@ test('the manifest name, the marketplace entry and the Backdrop guard all say sa
   const manifest = JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8'))
   const market = JSON.parse(readFileSync(new URL('../../../.claude-plugin/marketplace.json', import.meta.url), 'utf8'))
   assert.equal(manifest.name, 'sapp-mod')
-  assert.deepEqual(market.plugins.map(p => p.name), ['sapp-mod'])
+  assert.ok(market.plugins.some(p => p.name === 'sapp-mod' && p.source === './plugins/sapp-mod'))
   // The engine passes the manifest name as props.plugin, so the guard must accept exactly it.
   const out = await render(registered(), 'Backdrop', { surface: 'desktop', props: { scene: 'sapp-dots', plugin: manifest.name } })
   assert.equal(out.type, 'Svg')
