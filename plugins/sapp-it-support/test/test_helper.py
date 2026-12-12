@@ -1,0 +1,272 @@
+"""The it-support agent's helper (helper.py), run as the agent runs it: on text saved from real git commands on a real repo and from
+real gh output (fixtures/README.md), with no git or gh on PATH, since the helper must never start a program."""
+import datetime
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+import support
+import helper
+
+H = support.HEAD
+HELPER = os.path.join(support.SCRIPTS, "helper.py")
+
+
+class HelperCase(support.RepoCase):
+    MARKED = True
+
+    def setUp(self):
+        super().setUp()
+        if self.MARKED:
+            self.install()
+        self.empty = os.path.join(self.tmp, "empty-path")
+        os.makedirs(self.empty)
+        self.t = os.path.join(self.tmp, "t")
+        os.makedirs(self.t)
+
+    def run_helper(self, *args):
+        """The helper with a PATH that holds no program at all."""
+        p = subprocess.run([sys.executable, "-I", HELPER] + list(args), capture_output=True, text=True,
+                           env={"PATH": self.empty})
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+    def ok(self, *args):
+        rc, out, err = self.run_helper(*args)
+        self.assertEqual(rc, 0, out + err)
+        return out
+
+    def save_out(self, name, *git_args):
+        """What the agent does: run a plain git command and save its stdout to a file."""
+        p = subprocess.run(["git", "-C", self.repo] + list(git_args), capture_output=True, check=True)
+        path = os.path.join(self.t, name)
+        with open(path, "wb") as f:
+            f.write(p.stdout)
+        return path
+
+    def put(self, name, text):
+        path = os.path.join(self.t, name)
+        with open(path, "w") as f:
+            f.write(text if isinstance(text, str) else json.dumps(text))
+        return path
+
+    def write(self, rel, text="x\n"):
+        p = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+
+
+class NoPrograms(HelperCase):
+    def test_the_helper_never_loads_subprocess(self):
+        p = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import helper, itlib; "
+                            "print('subprocess' in sys.modules, 'socket' in sys.modules)" % support.SCRIPTS],
+                           capture_output=True, text=True)
+        self.assertEqual(p.stdout.strip(), "False False", p.stderr)
+
+    def test_it_runs_with_no_program_on_path(self):
+        self.assertIn("marked: yes", self.ok("info", "--root", self.repo))
+
+
+class Info(HelperCase):
+    def test_a_marked_repo(self):
+        self.write(".vibemaestro/it-support.json", json.dumps(dict(support.marker(), default_branch=None)))
+        self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/trunk"),
+                         "marked: yes\nlanguage: vi\nmain: trunk\nit_contact: nhóm chat \"IT hỗ trợ\"\n"
+                         "it_reviewers: @it-reviewer-1 @hoasen-demo/it")
+
+    def test_the_markers_default_branch_wins(self):
+        self.write(".vibemaestro/it-support.json", json.dumps(support.marker(default_branch="develop")))
+        self.assertIn("main: develop", self.ok("info", "--root", self.repo, "--remote-head", "origin/main"))
+
+    def test_no_remote_head_means_main(self):
+        self.assertIn("main: main", self.ok("info", "--root", self.repo, "--remote-head", ""))
+
+
+class Unmarked(HelperCase):
+    MARKED = False
+
+    def test_info_uses_the_defaults(self):
+        self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/main"),
+                         "marked: no\nlanguage: vi\nmain: main\nit_contact: kênh liên hệ nội bộ của IT\nit_reviewers: IT")
+
+    def test_the_floor_still_sends_a_pr_to_it(self):
+        support.git(self.repo, "switch", "-q", "-c", "work/x")
+        self.write(".github/workflows/x.yml")
+        self.write("agent-config/tools/send.py")
+        support.git(self.repo, "add", "-A")
+        support.git(self.repo, "commit", "-qm", "x")
+        paths = self.save_out("paths", "diff", "--name-only", "-z", "--no-renames", "origin/main...HEAD")
+        out = self.ok("prepare-pr", "--root", self.repo, "--paths", paths, "--summary", "x",
+                      "--body-out", os.path.join(self.t, "body.md"), "--comment-out", os.path.join(self.t, "c.md"))
+        self.assertEqual(out.splitlines()[0], "dangerous")
+        self.assertIn("kênh liên hệ nội bộ của IT", out)
+        self.assertEqual(out.splitlines()[2:], [".github/workflows/x.yml"])  # extra globs come only from a marker
+        with open(os.path.join(self.t, "c.md")) as f:
+            self.assertTrue(f.read().startswith("<!-- it-support:called-it -->\nIT PR này chạm vùng cần IT duyệt"))
+
+
+class Save(HelperCase):
+    def status(self):
+        return self.save_out("status", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+
+    def save(self, branch, prs=None):
+        args = ["save", "--root", self.repo, "--branch", branch, "--main", "main", "--status", self.status()]
+        if prs is not None:
+            args += ["--prs", self.put("prs.json", prs)]
+        return self.ok(*args).splitlines()[0]
+
+    def test_nothing_to_save(self):
+        self.assertEqual(self.save("main"), "nothing")
+
+    def test_on_main_a_new_branch(self):
+        self.write("báo cáo tuần.md")
+        self.assertEqual(self.save("main"), "new-branch main")
+        self.assertEqual(self.save("MASTER"), "new-branch main")
+
+    def test_detached_a_new_branch(self):
+        self.write("a.md")
+        self.assertEqual(self.save(""), "new-branch detached")
+
+    def test_a_work_branch_without_pr_commits_here(self):
+        self.write("a.md")
+        self.assertEqual(self.save("work/x", support.fixture_json("gh", "pr-list-none.json")), "commit-here")
+
+    def test_a_branch_whose_pr_merged_gets_a_new_branch(self):
+        self.write("a.md")
+        self.assertEqual(self.save("work/x", support.fixture_json("gh", "pr-list-head.json")), "new-branch done")
+
+    def test_a_branch_whose_pr_waits_for_it_gets_a_new_branch(self):
+        self.write("a.md")
+        prs = support.fixture_json("gh", "pr-list-head.json")
+        open_pr = dict(prs[0], state="OPEN", number=173, labels=[{"name": "can-it-duyet"}])
+        self.assertEqual(self.save("work/x", prs + [open_pr]), "new-branch wait")
+        self.assertEqual(self.save("work/x", [dict(open_pr, labels=[])]), "commit-here")
+
+    def test_the_real_conflict_status_lists_the_files(self):
+        path = os.path.join(self.t, "status-z")
+        with open(path, "wb") as f:
+            f.write(support.fixture("git", "status-porcelain-z.bin", mode="rb"))
+        out = self.ok("save", "--root", self.repo, "--branch", "work/x", "--main", "main", "--status", path)
+        self.assertEqual(out.splitlines()[0], "conflict")
+        self.assertIn("conflict.txt", out)
+
+    def test_a_broken_pr_list_is_bad_input(self):
+        self.write("a.md")
+        rc, out, _ = self.run_helper("save", "--root", self.repo, "--branch", "work/x", "--main", "main",
+                                     "--status", self.status(), "--prs", self.put("prs.json", "gh: not logged in"))
+        self.assertEqual((rc, out.splitlines()[0]), (2, "bad-input"))
+
+
+class BranchName(unittest.TestCase):
+    def test_a_vietnamese_topic_becomes_a_plain_name(self):
+        now = datetime.datetime(2026, 12, 12, 14, 30)
+        self.assertEqual(helper.branch_name("Báo cáo tuần: Đà Nẵng!", now), "work/2026-12-12-1430-bao-cao-tuan-da-nang")
+        self.assertEqual(helper.branch_name("???", now), "work/2026-12-12-1430-viec")
+
+
+class PreparePr(HelperCase):
+    def branch(self):
+        support.git(self.repo, "switch", "-q", "-c", "work/x")
+
+    def paths(self):
+        return self.save_out("paths", "diff", "--name-only", "-z", "--no-renames", "origin/main...HEAD")
+
+    def prepare(self):
+        return self.ok("prepare-pr", "--root", self.repo, "--paths", self.paths(), "--summary", "Thêm báo cáo tuần",
+                       "--body-out", os.path.join(self.t, "body.md"), "--comment-out", os.path.join(self.t, "c.md"))
+
+    def test_a_normal_pr(self):
+        self.branch()
+        self.write("reports/tuần 1.md")
+        support.git(self.repo, "add", "-A")
+        support.git(self.repo, "commit", "-qm", "x")
+        self.assertEqual(self.prepare().splitlines()[0], "normal")
+        with open(os.path.join(self.t, "body.md")) as f:
+            self.assertEqual(f.read(), "## Việc này làm gì\n\nThêm báo cáo tuần\n\n## Có chạm vùng cần IT duyệt không?\n\n"
+                                       "- [ ] Có: -\n- [x] Không\n\nTạo bởi agent it-support.\n")
+        self.assertFalse(os.path.exists(os.path.join(self.t, "c.md")))
+
+    def test_a_rename_out_of_the_it_area_is_dangerous_by_its_old_name(self):
+        self.write(".claude/agents/sales.md")
+        support.git(self.repo, "add", "-A")
+        support.git(self.repo, "commit", "-qm", "agent")
+        support.git(self.repo, "push", "-q", "origin", "main")
+        self.branch()
+        support.git(self.repo, "mv", ".claude/agents/sales.md", "sales.md")
+        support.git(self.repo, "commit", "-qm", "move")
+        out = self.prepare().splitlines()
+        self.assertEqual((out[0], out[2:]), ("dangerous", [".claude/agents/sales.md"]))
+        with open(os.path.join(self.t, "c.md")) as f:
+            self.assertEqual(f.read(), "<!-- it-support:called-it -->\n@it-reviewer-1 @hoasen-demo/it PR này chạm vùng cần IT "
+                                       "duyệt: .claude/agents/sales.md. Nhờ IT xem và Approve; IT merge khi đã ổn.\n")
+
+    def test_an_unreadable_sdlc_json_sends_the_pr_to_it(self):
+        self.branch()
+        self.write("a.md")
+        support.git(self.repo, "add", "-A")
+        support.git(self.repo, "commit", "-qm", "x")
+        self.write(".vibemaestro/sdlc.json", "{broken")
+        self.assertEqual(self.prepare().splitlines()[0], "dangerous")
+
+
+class MergePlan(HelperCase):
+    def plan(self, view=None, checks=None, paths="a.md", head=H):
+        v = dict(support.fixture_json("gh", "pr-view.json"), state="OPEN", mergeable="MERGEABLE")
+        v.update(view or {})
+        c = support.fixture("gh", "checks.json") if checks is None else checks
+        args = ["merge-plan", "--root", self.repo, "--view", self.put("view.json", v), "--checks", self.put("checks.json", c),
+                "--paths", self.put("paths", paths.replace(" ", "\0")), "--local-head", head,
+                "--comment-out", os.path.join(self.t, "c.md")]
+        rc, out, err = self.run_helper(*args)
+        return rc, out.splitlines()[0]
+
+    def test_a_ready_normal_pr_merges_on_its_head(self):
+        self.assertEqual(self.plan(), (0, "merge " + H))
+        self.assertEqual(self.plan(checks=support.fixture("gh", "checks-none.stderr.txt")), (0, "merge " + H))
+
+    def test_a_dangerous_pr_is_never_merged_even_when_checks_pass(self):
+        self.assertEqual(self.plan(paths="a.md .github/workflows/ci.yml"), (0, "wait-it call-it"))
+        self.assertTrue(os.path.exists(os.path.join(self.t, "c.md")))
+        os.remove(os.path.join(self.t, "c.md"))
+        self.assertEqual(self.plan(view={"labels": [{"name": "can-it-duyet"}]}, paths="hooks/x.py"), (0, "wait-it"))
+        self.assertFalse(os.path.exists(os.path.join(self.t, "c.md")))
+
+    def test_checks_and_mergeability(self):
+        failing = json.dumps([{"bucket": "pass", "name": "a"}, {"bucket": "fail", "name": "test"}])
+        self.assertEqual(self.plan(checks=failing), (0, "checks-fail"))
+        self.assertEqual(self.plan(checks=support.fixture("gh", "checks-pending.json")), (0, "checks-wait"))
+        self.assertEqual(self.plan(view={"mergeable": "CONFLICTING"}), (0, "conflict"))
+        self.assertEqual(self.plan(view={"mergeable": "UNKNOWN"}), (0, "unknown"))
+        self.assertEqual(self.plan(view=support.fixture_json("gh", "pr-view-mergeable.json")), (0, "merge " + H))
+
+    def test_unsent_work_and_closed_prs(self):
+        self.assertEqual(self.plan(head="b" * 40), (0, "send-first"))
+        self.assertEqual(self.plan(view={"state": "MERGED"}), (0, "not-open"))
+
+    def test_unreadable_checks_are_bad_input(self):
+        self.assertEqual(self.plan(checks="HTTP 502: server error"), (2, "bad-input"))
+        self.assertEqual(self.plan(checks="{}"), (2, "bad-input"))
+
+
+class PushError(HelperCase):
+    def test_the_real_refusal_is_behind(self):
+        f = self.put("push.txt", support.fixture("git", "push-behind.txt"))
+        self.assertEqual(self.ok("push-error", "--root", self.repo, "--file", f).splitlines()[0], "behind")
+
+    def test_any_other_text_is_unknown_and_names_the_contact(self):
+        f = self.put("push.txt", "remote: Permission to x denied.\nfatal: unable to access")
+        out = self.ok("push-error", "--root", self.repo, "--file", f)
+        self.assertEqual(out, "unknown\nsay: Không nhận ra lỗi gửi lên này. Gửi nguyên văn lỗi cho IT qua nhóm chat \"IT hỗ trợ\".")
+
+
+class ReportSecret(HelperCase):
+    def test_it_says_stop_and_message_it(self):
+        out = self.ok("report-secret", "--root", self.repo)
+        self.assertTrue(out.startswith("stop\nsay: Dừng lại: đừng xoá, đừng sửa lịch sử"), out)
+        self.assertIn("nhóm chat \"IT hỗ trợ\"", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

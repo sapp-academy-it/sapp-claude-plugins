@@ -1,0 +1,17 @@
+{
+  "description": "sapp-it-support: chặn lưu secret hay file quá lớn ở mọi repo; trong repo có dấu IT (.vibemaestro/it-support.json) chặn merge, đẩy và ghi GitHub nguy hiểm. Chỉ xét lệnh Bash nhắc git, gh, curl, wget và việc sửa file trong thư mục .git; lỗi của chính hook thì cho qua.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/py.sh\" hook.py",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+[
+ {
+  "sha": "af523ae55eee50554bf6454251bf0ce82ecca903",
+  "filename": "docs/old-settings.json",
+  "status": "renamed",
+  "additions": 1,
+  "deletions": 1,
+  "changes": 2,
+  "blob_url": "https://github.com/hoasen-demo/sales-agents/blob/59772c9d440420d1c5e8326894decb32cefca7c6/.github%2Fskills%2Fcode-review%2FSKILL.md",
+  "raw_url": "https://github.com/hoasen-demo/sales-agents/raw/59772c9d440420d1c5e8326894decb32cefca7c6/.github%2Fskills%2Fcode-review%2FSKILL.md",
+  "contents_url": "https://api.github.com/repos/hoasen-demo/sales-agents/contents/.github%2Fskills%2Fcode-review%2FSKILL.md?ref=59772c9d440420d1c5e8326894decb32cefca7c6",
+  "previous_filename": ".claude/settings.json"
+ },
+ {
+  "sha": "c463ce250dcac040991bb1db71cb887bfd6872ef",
+  "filename": "AGENTS.md",
+  "status": "modified",
+  "additions": 1,
+  "deletions": 1,
+  "changes": 2,
+  "blob_url": "https://github.com/hoasen-demo/sales-agents/blob/59772c9d440420d1c5e8326894decb32cefca7c6/AGENTS.md",
+  "raw_url": "https://github.com/hoasen-demo/sales-agents/raw/59772c9d440420d1c5e8326894decb32cefca7c6/AGENTS.md",
+  "contents_url": "https://api.github.com/repos/hoasen-demo/sales-agents/contents/AGENTS.md?ref=59772c9d440420d1c5e8326894decb32cefca7c6"
+ }
+]

@@ -1,0 +1,23 @@
+{
+ "session_id": "851e0fc0-df5f-42e0-8609-14aadf26e233",
+ "transcript_path": "/home/user/.claude/projects/-home-user-repo/SESSION.jsonl",
+ "cwd": "/home/user/repo",
+ "prompt_id": "83f6e7ba-b015-4dd8-9965-1656aa3d5a57",
+ "permission_mode": "default",
+ "effort": {
+  "level": "high"
+ },
+ "model": "claude-opus-5-5",
+ "context_window": {
+  "context_window_size": 1000000
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Edit",
+ "tool_input": {
+  "file_path": "/home/user/repo/note.txt",
+  "old_string": "hello",
+  "new_string": "hi",
+  "replace_all": false
+ },
+ "tool_use_id": "toolu_011iVtjYA4g7o1LGZyH6WMJP"
+}
