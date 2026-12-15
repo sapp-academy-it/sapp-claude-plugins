@@ -28,10 +28,10 @@ FIXTURE = {
     "ctx.tool_read.chars": 23016, "ctx.tool_read.tokens": 10461, "ctx.tool_bash.chars": 61448, "ctx.tool_bash.tokens": 27930,
     "ctx.tool_search.chars": 0, "ctx.tool_search.tokens": 0, "ctx.tool_web.chars": 0, "ctx.tool_web.tokens": 0,
     "ctx.tool_mcp.chars": 0, "ctx.tool_mcp.tokens": 0, "ctx.tool_other.chars": 2848, "ctx.tool_other.tokens": 1294,
-    "ctx.user_prompt.chars": 7986, "ctx.user_prompt.tokens": 3629, "ctx.claude_text.chars": 28399,
-    "ctx.claude_text.tokens": 12908, "ctx.attachment.chars": 54175, "ctx.attachment.tokens": 24624,
+    "ctx.user_prompt.chars": 7986, "ctx.user_prompt.tokens": 3629, "ctx.claude_text.chars": 27932,
+    "ctx.claude_text.tokens": 12696, "ctx.attachment.chars": 54175, "ctx.attachment.tokens": 24624,
     "ctx.skill.chars": 22896, "ctx.skill.tokens": 10407, "ctx.compact_summary.chars": 0, "ctx.compact_summary.tokens": 0,
-    "mcp_tools": 0, "mcp_servers": 0, "skills_listed": 36, "skills_loaded": 2, "big_reads": 0, "big_bash": 2, "big_mcp": 0,
+    "skills_listed": 36, "skills_loaded": 2, "big_reads": 0, "big_bash": 2, "big_mcp": 0,
     "rereads": 1, "cache_breaks": 0, "unknown_lines": 0}
 
 
@@ -217,16 +217,51 @@ class Measure(unittest.TestCase):
         self.assertIsNone(session.measure(path, "another-session"))
 
     def test_odd_model_ids_are_other(self):
+        """Only a model family with digits is a key: a gateway alias in lower case (free text) is `other`."""
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        lines = [tool_use("Bash", {}, "t%d" % i, "m%d" % i, model=m)
-                 for i, m in enumerate(("claude-%s/../x" % MARK, "Claude-Opus", None, "x" * 200, "claude-sonnet-5-5"))]
-        lines.append(tool_use("Bash", {}, "t9", "m9", model="<synthetic>"))
+        odd = ("claude-%s/../x" % MARK, "Claude-Opus", None, "x" * 200, "claude-du-an-%s-mua-lai" % MARK, "claude-%s" % MARK,
+               "claude-opus-%s" % MARK, "claude-opus", "us.anthropic.claude-opus-5-5-v1:0")
+        good = ("claude-sonnet-5-5", "claude-haiku-4-5-20251001", "claude-3-5-sonnet-20241022", "claude-3-haiku-20240307")
+        lines = [tool_use("Bash", {}, "t%d" % i, "m%d" % i, model=m) for i, m in enumerate(odd + good)]
+        lines.append(tool_use("Bash", {}, "t99", "m99", model="<synthetic>"))
         got = session.measure(write(tmp, lines), SID)
-        self.assertEqual(sorted(k for k in got if k.startswith("model.")),
-                         ["model.claude-sonnet-5-5.output_tokens", "model.claude-sonnet-5-5.requests",
-                          "model.other.output_tokens", "model.other.requests"])
-        self.assertEqual((got["model.other.requests"], got["requests"]), (4, 5))
+        self.assertEqual(sorted({k.rsplit(".", 1)[0] for k in got if k.startswith("model.")}),
+                         ["model.claude-3-5-sonnet-20241022", "model.claude-3-haiku-20240307",
+                          "model.claude-haiku-4-5-20251001", "model.claude-sonnet-5-5", "model.other"])
+        self.assertEqual((got["model.other.requests"], got["requests"]), (9, 13))
+
+    def test_mcp_tools_called_but_never_listed_are_counted_not_zero(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lines = MAIN + [tool_use("mcp__drive__search", {}, "t1", "m1"), tool_result("t1", "x" * 20000)]
+        got = session.measure(write(tmp, lines), SID)
+        self.assertEqual((got["mcp_tools"], got["mcp_servers"], got["big_mcp"]), (1, 1, 1))
+        self.assertNotIn("mcp_tools", session.measure(write(tmp, MAIN), SID))  # a tool list with no MCP name
+
+    def test_a_huge_line_without_newline_stops_at_the_read_limit(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = write(tmp, [prompt("a")])
+        with open(path, "ab") as f:
+            f.truncate(os.path.getsize(path) + (8 << 30))  # 8 sparse GB with no newline: about 8 s to read through
+        start = time.time()
+        with mock.patch.object(session, "READ_LIMIT", 64 << 20):
+            got = session.measure(path, SID)
+        self.assertLess(time.time() - start, 2)
+        self.assertEqual((got["truncated"], got["turns"]), (1, 1))
+
+    def test_a_measure_past_its_time_stops_and_says_truncated(self):
+        with mock.patch.object(session, "MEASURE_SECONDS", -1):
+            got = session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID)
+        self.assertEqual((got["truncated"], got["requests"]), (1, 0))
+
+    def test_numbers_beyond_int64_are_clamped_in_the_record(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        got = session.measure(write(tmp, [tool_use("Bash", {}, "t", "m", usage={"input_tokens": 10 ** 30})]), SID)
+        attrs = session.otlp("e", got, 0)["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"]
+        self.assertIn({"key": "input_tokens", "value": {"intValue": "9223372036854775807"}}, attrs)
 
 
 class NoLeak(ContextCase):
@@ -247,7 +282,7 @@ class NoLeak(ContextCase):
                  {"type": "custom-title", "customTitle": m, "sessionId": SID},
                  {"type": "summary", "summary": m}, {"type": "%s-type" % m, "x": m},
                  tool_use("Read", {"file_path": "/home/%s/a.txt" % m}, "t1", "m1"), tool_result("t1", "%s content" % m),
-                 tool_use("Bash", {"command": "cat %s" % m}, "t2", "m2", model="claude-%s" % m.upper()),
+                 tool_use("Bash", {"command": "cat %s" % m}, "t2", "m2", model="claude-%s" % m),
                  tool_result("t2", "%s out" % m),
                  tool_use("mcp__%s__%s" % (m, m), {"q": m}, "t3", "m3"), tool_result("t3", [{"type": "text", "text": m}]),
                  skill_call, tool_result("ts", "Launching skill: %s-skill" % m), skill_body]
@@ -316,6 +351,18 @@ class Send(ContextCase):
         self.run_ctx(now=lambda: t0 + 601)
         self.run_ctx("SessionEnd", now=lambda: t0 + 602)
         self.assertEqual([r["seq"] for r in self.records()], [1, 2])
+
+    def test_a_stop_that_measured_while_another_stop_sent_sends_nothing(self):
+        real, other = session.measure, []
+
+        def measure_while_another_stop_sends(path, sid):
+            if not other:
+                other.append(1)
+                self.run_ctx()  # the other Stop: passes the same check, sends and saves first
+            return real(path, sid)
+        with mock.patch.object(session, "measure", measure_while_another_stop_sends):
+            self.run_ctx()
+        self.assertEqual([r["seq"] for r in self.records()], [1])
 
     def test_reasons(self):
         cases = [({"CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT": ""}, {}, "no_endpoint"),
@@ -456,6 +503,36 @@ class Cost(unittest.TestCase):
         self.assertLess(float(took), 5)
         self.assertLess(int(peak_kb) / 1024, 200)
         self.assertGreater(int(requests), 31 * 20)
+
+    def peak(self, path):
+        code = ("import resource, sys, time; sys.path.insert(0, %r); import session; t = time.time(); "
+                "session.measure(sys.argv[1], %r); "
+                "print(time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)" % (SCRIPTS, SID))
+        p = subprocess.run([sys.executable, "-I", "-B", "-c", code, path], capture_output=True, text=True, timeout=60)
+        took, peak_kb = p.stdout.split()
+        return float(took), int(peak_kb) / 1024
+
+    def test_hostile_shapes_stay_under_200_mb_and_5_seconds(self):
+        """Many requests with bloated usage, and a line at the line limit that json.loads blows up, both from a 20 MB file."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, SID + ".jsonl")
+        with open(path, "w") as f:
+            i = 0
+            while f.tell() < 20 << 20:
+                f.write('{"type":"assistant","message":{"id":"%d","usage":{"input_tokens":1,"x":[%s]}}}\n'
+                        % (i, ",".join(["{}"] * 300)))
+                i += 1
+        took, peak = self.peak(path)
+        print("\nhostile usage, 20 MB: %.2f s, peak %.0f MB" % (took, peak))
+        self.assertLess((took, peak), (5, 200))
+        with open(path, "w") as f:
+            for _ in range(10):
+                f.write('{"type":"user","message":{"content":[%s{}]}}\n' % ("{}," * (session.LINE_LIMIT // 3 - 20)))
+        took, peak = self.peak(path)
+        print("hostile lines at the limit, 20 MB: %.2f s, peak %.0f MB" % (took, peak))
+        self.assertLess(took, 5)
+        self.assertLess(peak, 200)
 
 
 if __name__ == "__main__":

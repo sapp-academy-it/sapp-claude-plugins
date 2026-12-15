@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -40,10 +41,14 @@ AXIOM_HOSTS = ("api.axiom.co", "us-east-1.aws.edge.axiom.co", "eu-central-1.aws.
 CONTEXT_EVENT = "sapp.session_context"
 CONTEXT_EVERY = 1800  # seconds between two context records of a running session (sent at a Stop)
 READ_LIMIT = 256 << 20  # transcript bytes read per measure, subagents included; beyond it the record says truncated
-LINE_LIMIT = 16 << 20  # a longer transcript line is skipped and counted as unknown
+LINE_LIMIT = 2 << 20  # a longer transcript line is skipped and counted as unknown (json.loads of `{},{},…` takes ~55x its size)
+MEASURE_SECONDS = 20  # a measure stops here and says truncated; the Stop hook is killed at 30 s
+INT64_MAX = (1 << 63) - 1
 BIG = {"read": 20000, "bash": 10000, "mcp": 10000}  # characters of one tool result that count as big_<kind>
 CACHE_BREAK = 100000  # tokens of one request not read from cache
-MODEL_ID = re.compile(r"claude-[a-z0-9.-]{1,64}\Z")  # any other model id is sent as `other`
+# a model family and digits only, so a gateway alias a person typed cannot leave as a key; any other id is sent as `other`
+MODEL_ID = re.compile(r"claude-(?:(?:opus|sonnet|haiku|fable)(?:-[0-9]{1,8}){1,4}|(?:[0-9]{1,8}-){1,3}(?:opus|sonnet|haiku)"
+                      r"(?:-[0-9]{1,8})?)\Z")
 TOOL_KIND = {"Read": "read", "NotebookRead": "read", "Bash": "bash", "BashOutput": "bash", "PowerShell": "bash",
              "Grep": "search", "Glob": "search", "LS": "search", "WebFetch": "web", "WebSearch": "web"}
 KINDS = ("tool_read", "tool_bash", "tool_search", "tool_web", "tool_mcp", "tool_other", "user_prompt", "claude_text",
@@ -101,7 +106,7 @@ def otlp(event, attributes, now_ns):
         if isinstance(value, float):
             return {"key": key, "value": {"doubleValue": value}}
         if isinstance(value, int):
-            return {"key": key, "value": {"intValue": str(value)}}
+            return {"key": key, "value": {"intValue": str(min(value, INT64_MAX))}}  # a hostile sum must stay an int64
         return {"key": key, "value": {"stringValue": value}}
     return {"resourceLogs": [{
         "resource": {"attributes": [attr("service.name", "sapp-session")]},
@@ -218,6 +223,9 @@ def count(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+USAGE = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
 def context_tokens(usage):
     return sum(count(usage.get(k)) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
 
@@ -236,42 +244,45 @@ def size(node):
     return n
 
 
-def lines(path, budget):
-    """Each line of `path` as bytes, or None for a line longer than LINE_LIMIT (skipped); budget[0] is what is left to read."""
+def lines(path, budget, deadline):
+    """Each line of `path` as bytes, or None for a line longer than LINE_LIMIT (skipped); budget[0] is what is left to read.
+    OverflowError when the budget or the time (time.monotonic() past `deadline`) runs out."""
+    def take(f):
+        chunk = f.readline(LINE_LIMIT + 1)
+        budget[0] -= len(chunk)
+        if budget[0] < 0 or time.monotonic() > deadline:
+            raise OverflowError
+        return chunk
     with open(path, "rb") as f:
         while True:
-            line = f.readline(LINE_LIMIT + 1)
+            line = take(f)
             if not line:
                 return
-            budget[0] -= len(line)
             if len(line) > LINE_LIMIT:
                 while line and not line.endswith(b"\n"):
-                    line = f.readline(LINE_LIMIT)
-                    budget[0] -= len(line)
+                    line = take(f)
                 line = None
-            if budget[0] < 0:
-                raise OverflowError
             yield line
 
 
 class Measure:
     """What one session's transcript says about its context: counts and characters only, nothing a person or a tool wrote is
-    kept past the line being read (file paths sit in a set in memory to count re-reads)."""
+    kept past the line being read; ids and file paths are kept as hashes, so memory grows by a few numbers per request."""
 
     def __init__(self):
-        self.requests = {}  # message id -> (model, usage, main); split lines of one answer share the id
+        self.requests = {}  # hash of message id -> Request; split lines of one answer share the id
         self.chars = dict.fromkeys(KINDS, 0)
         self.n = dict.fromkeys(("turns", "compactions", "skills_loaded", "big_read", "big_bash", "big_mcp", "rereads",
                                 "unknown_lines"), 0)
-        self.tools, self.skills, self.paths = {}, set(), set()
-        self.mcp = self.skills_listed = None  # absent until the transcript lists them
-        self.times = []
-        self.steps, self.since = [], 0  # (message id, context tokens, input characters before it) of each main request
+        self.tools, self.skills, self.paths = {}, set(), set()  # hash of tool call id -> tool kind; Skill call ids; paths read
+        self.mcp = self.skills_listed = None  # absent until the transcript names them
+        self.times = None  # (first, last) of the main transcript
+        self.steps, self.since = [], 0  # (message id hash, context tokens, input characters before it) of each main request
         self.truncated = False
 
-    def read(self, path, main, budget):
+    def read(self, path, main, budget, deadline):
         try:
-            for raw in lines(path, budget):
+            for raw in lines(path, budget, deadline):
                 try:
                     d = json.loads(raw)
                     if not isinstance(d, dict):
@@ -293,7 +304,8 @@ class Measure:
         kind = d.get("type")
         if main and isinstance(d.get("timestamp"), str):
             try:
-                self.times.append(datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp())
+                t = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+                self.times = (min(t, self.times[0]), max(t, self.times[1])) if self.times else (t, t)
             except ValueError:
                 pass
         if kind == "assistant":
@@ -312,27 +324,33 @@ class Measure:
 
     def assistant(self, m, main):
         for b in map(obj, items(m.get("content"))):
-            if b.get("type") in ("text", "thinking"):
-                self.add("claude_text", size(b.get(b["type"])), main)
+            if b.get("type") == "text":  # thinking is not counted: the transcript keeps no text of it
+                self.add("claude_text", size(b.get("text")), main)
             elif b.get("type") == "tool_use":
                 name, tool_id, args = b.get("name"), b.get("id"), b.get("input")
                 name = name if isinstance(name, str) else ""
+                kind = "mcp" if name.startswith("mcp__") else TOOL_KIND.get(name, "other")
                 self.add("claude_text", size(args), main)
+                if kind == "mcp":  # a used MCP tool counts as listed: tools not deferred are listed nowhere else
+                    self.list_mcp([name], [])
                 if isinstance(tool_id, str):
-                    self.tools[tool_id] = name
+                    self.tools[hash(tool_id)] = kind
                     if name == "Skill":
-                        self.skills.add(tool_id)
+                        self.skills.add(hash(tool_id))
                 path = obj(args).get("file_path")
                 if name == "Read" and isinstance(path, str):
-                    self.n["rereads"] += path in self.paths
-                    self.paths.add(path)
+                    self.n["rereads"] += hash(path) in self.paths
+                    self.paths.add(hash(path))
         mid, usage, model = m.get("id"), m.get("usage"), m.get("model")
         if not isinstance(mid, str) or not isinstance(usage, dict) or model == "<synthetic>":
             return  # <synthetic>: a message Claude Code wrote itself, no API call
-        if mid not in self.requests and main:
-            self.steps.append((mid, context_tokens(usage), self.since))
+        key = hash(mid)
+        if key not in self.requests and main:
+            self.steps.append((key, context_tokens(usage), self.since))
             self.since = 0
-        self.requests[mid] = (model, usage, main)  # the last line of an answer carries its final usage
+        model = model if isinstance(model, str) and MODEL_ID.match(model) else "other"
+        # the last line of an answer carries its final usage
+        self.requests[key] = (model, main) + tuple(count(usage.get(k)) for k in USAGE)
 
     def user(self, d, main):
         m = obj(d.get("message"))
@@ -343,8 +361,7 @@ class Measure:
         for b in map(obj, [{"type": "text", "text": content}] if isinstance(content, str) else items(content)):
             if b.get("type") == "tool_result":
                 tool_id = b.get("tool_use_id")
-                name = self.tools.get(tool_id, "") if isinstance(tool_id, str) else ""
-                kind = "mcp" if name.startswith("mcp__") else TOOL_KIND.get(name, "other")
+                kind = self.tools.get(hash(tool_id), "other") if isinstance(tool_id, str) else "other"
                 n = size(b.get("content"))
                 self.add("tool_" + kind, n, main)
                 if n > BIG.get(kind, n):
@@ -355,7 +372,7 @@ class Measure:
                 if not d.get("isMeta"):
                     self.add("user_prompt", n, main)
                     prompt = True
-                elif isinstance(source, str) and source in self.skills:
+                elif isinstance(source, str) and hash(source) in self.skills:
                     self.add("skill", n, main)
                     self.n["skills_loaded"] += 1
                 else:
@@ -367,39 +384,42 @@ class Measure:
         if kind == "skill_listing" and count(a.get("skillCount")):
             self.skills_listed = a["skillCount"]
         if kind == "deferred_tools_delta":
-            # shortcut: MCP tools are counted from the deferred tool list (names mcp__<server>__<tool>, per the hooks docs);
-            # a session whose tools are not deferred lists none, so mcp_* stay absent there
-            self.mcp = set() if self.mcp is None else self.mcp
-            for name in items(a.get("addedNames")) + items(a.get("readdedNames")):
-                if isinstance(name, str) and name.startswith("mcp__"):
-                    self.mcp.add(name)
-            for name in items(a.get("removedNames")):
-                self.mcp.discard(name) if isinstance(name, str) else None
+            # shortcut: MCP tools are read from the deferred tool list and from calls (names mcp__<server>__<tool>, per the
+            # hooks docs), not yet seen in a real transcript; the dry run on a real one is how to check
+            self.list_mcp(items(a.get("addedNames")) + items(a.get("readdedNames")), items(a.get("removedNames")))
         if kind not in NOT_CONTEXT:
             self.add("attachment", size({k: v for k, v in a.items() if k not in NAME_LISTS}), main)
+
+    def list_mcp(self, added, removed):
+        """MCP tool names, kept as (server hash, tool hash); the set exists once one MCP name was seen, so mcp_* is never a
+        guessed 0 (a session whose MCP tools are loaded up front and never called names none)."""
+        for name in added:
+            if isinstance(name, str) and name.startswith("mcp__"):
+                self.mcp = self.mcp or set()
+                self.mcp.add((hash(name.split("__")[1]), hash(name)))
+        for name in removed:
+            if self.mcp and isinstance(name, str) and name.startswith("mcp__"):
+                self.mcp.discard((hash(name.split("__")[1]), hash(name)))
 
     def attributes(self, session_id, subagents):
         a = {"session.id": session_id, "requests": len(self.requests), "turns": self.n["turns"],
              "compactions": self.n["compactions"], "subagents": subagents}
-        if len(self.times) > 1:
-            a["duration_s"] = int(max(self.times) - min(self.times))
-        usage = [u for _, u, _ in self.requests.values()]
-        for key, field in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
-                           ("cache_read_tokens", "cache_read_input_tokens"),
-                           ("cache_creation_tokens", "cache_creation_input_tokens")):
-            a[key] = sum(count(u.get(field)) for u in usage)
-        main_ctx = [context_tokens(u) for _, u, main in self.requests.values() if main]
+        if self.times and self.times[1] > self.times[0]:
+            a["duration_s"] = int(self.times[1] - self.times[0])
+        reqs = list(self.requests.values())  # (model, main, input, output, cache read, cache creation)
+        for i, key in enumerate(("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")):
+            a[key] = sum(r[2 + i] for r in reqs)
+        main_ctx = [r[2] + r[4] + r[5] for r in reqs if r[1]]
         if main_ctx:
             a["max_context_tokens"], a["first_context_tokens"] = max(main_ctx), main_ctx[0]
-        for model, u, _ in self.requests.values():
-            model = model if isinstance(model, str) and MODEL_ID.match(model) else "other"
-            for key, n in (("requests", 1), ("output_tokens", count(u.get("output_tokens")))):
-                a["model.%s.%s" % (model, key)] = a.get("model.%s.%s" % (model, key), 0) + n
+        for r in reqs:
+            for key, n in (("requests", 1), ("output_tokens", r[3])):
+                a["model.%s.%s" % (r[0], key)] = a.get("model.%s.%s" % (r[0], key), 0) + n
         # context growth from one main request to the next, less what Claude wrote in between (its output_tokens, thinking
         # included, which the transcript keeps no text of), against the characters that came in: tool results, prompts...
         fit = [0, 0]
         for (prev, before, _), (_, ctx, chars) in zip(self.steps, self.steps[1:]):
-            grown = ctx - before - count(self.requests[prev][1].get("output_tokens"))
+            grown = ctx - before - self.requests[prev][3]
             if grown > 0 and chars:  # a drop is a compaction: no fit across it
                 fit[0], fit[1] = fit[0] + chars, fit[1] + grown
         ratio = fit[0] / fit[1] if fit[1] >= 10000 else 0
@@ -409,14 +429,13 @@ class Measure:
         for kind, n in self.chars.items():
             a["ctx.%s.chars" % kind], a["ctx.%s.tokens" % kind] = n, int(n / ratio)
         if self.mcp is not None:
-            a["mcp_tools"], a["mcp_servers"] = len(self.mcp), len({name.split("__")[1] for name in self.mcp})
+            a["mcp_tools"], a["mcp_servers"] = len(self.mcp), len({server for server, _ in self.mcp})
         if self.skills_listed is not None:
             a["skills_listed"] = self.skills_listed
         a["skills_loaded"] = self.n["skills_loaded"]
         a["big_reads"], a["big_bash"], a["big_mcp"] = self.n["big_read"], self.n["big_bash"], self.n["big_mcp"]
         a["rereads"] = self.n["rereads"]
-        a["cache_breaks"] = sum(count(u.get("input_tokens")) + count(u.get("cache_creation_input_tokens")) > CACHE_BREAK
-                                for u in usage)
+        a["cache_breaks"] = sum(r[2] + r[5] > CACHE_BREAK for r in reqs)
         a["unknown_lines"] = self.n["unknown_lines"]
         if self.truncated:
             a["truncated"] = 1
@@ -434,19 +453,25 @@ def measure(path, session_id):
                           and e.is_file(follow_symlinks=False))
     except OSError:
         subs = []
-    m, budget = Measure(), [READ_LIMIT]
-    m.read(path, True, budget)
+    m, budget, deadline = Measure(), [READ_LIMIT], time.monotonic() + MEASURE_SECONDS
+    m.read(path, True, budget, deadline)
     for sub in subs:
-        m.read(sub, False, budget)
+        m.read(sub, False, budget, deadline)
     return m.attributes(session_id, len(subs))
 
 
 def detach(raw):
     """Runs `context-run` on the same hook input in a process of its own: Claude Code gives a SessionEnd hook 1.5 s and may exit
     right after, and its docs say to start a fully detached process for work that must outlive the session."""
-    flags = {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}  # DETACHED_PROCESS
-    child = subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "context-run"], stdin=subprocess.PIPE,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+    args = ([sys.executable, "-I", "-B", os.path.abspath(__file__), "context-run"],)
+    kw = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.name != "nt":
+        child = subprocess.Popen(*args, start_new_session=True, **kw)
+    else:
+        try:  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, out of a job object that would kill it with Claude Code
+            child = subprocess.Popen(*args, creationflags=0x00000008 | 0x00000200 | 0x01000000, **kw)
+        except OSError:  # the job does not allow breaking away
+            child = subprocess.Popen(*args, creationflags=0x00000008 | 0x00000200, **kw)
     child.stdin.write(raw.encode("utf-8"))
     child.stdin.close()
 
@@ -488,6 +513,8 @@ def context(mode, raw, data, session_id, folder, path, env, now):
         time.sleep(0.2)
     try:
         state = load(path)
+        if not end and not skip and now() - seconds(state.get("context_sent_at")) < CONTEXT_EVERY:
+            return  # another Stop sent while this one was measuring
         if skip or attrs is None:
             state.update(info, context_reason=skip or "no_transcript")
         else:
@@ -594,6 +621,8 @@ if __name__ == "__main__":
         print(out or "not a transcript: the path must be an existing <session id>.jsonl", file=sys.stdout if out else sys.stderr)
         sys.exit(0 if out else 2)
     try:
+        if sys.argv[1:2] == ["context-run"] and hasattr(signal, "alarm"):
+            signal.alarm(60)  # the detached child has no hook timeout over it: a hung read or send ends here
         out = main(sys.argv[1] if len(sys.argv) > 1 else "", sys.stdin.buffer.read().decode("utf-8"), os.environ)
         if out:
             sys.stdout.write(out)

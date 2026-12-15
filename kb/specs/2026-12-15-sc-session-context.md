@@ -38,17 +38,17 @@ Intent là một task (không có AC đánh số của story); các AC dưới �
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` | số | tổng `usage` mỗi request (mỗi `message.id` một lần), cả subagent |
 | `max_context_tokens` | số | lớn nhất của input + cache_read + cache_creation một request, phiên chính |
 | `first_context_tokens` | số | của request đầu tiên phiên chính |
-| `model.<id>.requests`, `model.<id>.output_tokens` | số | theo mô hình; `<id>` chỉ nhận dạng `claude-[a-z0-9.-]{1,64}`, khác thì gộp vào `other` |
+| `model.<id>.requests`, `model.<id>.output_tokens` | số | theo mô hình; `<id>` chỉ nhận `claude-` + họ mô hình (opus/sonnet/haiku/fable) + số, khác thì gộp vào `other` (một bí danh gateway là chữ tự do) |
 | `ctx.<kind>.chars`, `ctx.<kind>.tokens` | số | ước tính cái đã vào ngữ cảnh, `<kind>`: `tool_read`, `tool_bash`, `tool_search`, `tool_web`, `tool_mcp`, `tool_other`, `user_prompt`, `claude_text` (chữ và đầu vào lời gọi công cụ, không tính thinking), `attachment` (phụ lục và nhắc hệ thống), `skill`, `compact_summary` |
 | `ratio_source` | `session_fit` \| `fixed_4` | `tokens = chars / ratio`; `session_fit` khi khớp được tỉ lệ từ chính phiên (độ tăng ngữ cảnh giữa các request so với số ký tự thêm vào, đủ ≥ 10.000 token và tỉ lệ trong 1,5-6), không thì 4 |
 | `chars_per_token` | số | tỉ lệ đã dùng (một chữ số thập phân) |
-| `mcp_servers`, `mcp_tools` | số | máy chủ và công cụ MCP được liệt kê (tên `mcp__<server>__<tool>` trong danh sách công cụ của transcript); không có danh sách thì vắng |
+| `mcp_servers`, `mcp_tools` | số | máy chủ và công cụ MCP được liệt kê (danh sách công cụ hoãn nạp) hoặc được gọi, tên `mcp__<server>__<tool>`; không thấy tên MCP nào thì vắng |
 | `skills_listed`, `skills_loaded` | số | skill được liệt kê (lần liệt kê cuối); skill được nạp (thân skill gắn với một lời gọi `Skill`) |
 | `big_reads`, `big_bash`, `big_mcp` | số | kết quả Read > 20.000 ký tự, Bash > 10.000, MCP > 10.000 |
 | `rereads` | số | lần Read một tệp đã đọc trong phiên (so trong bộ nhớ, không lưu tên) |
 | `cache_breaks` | số | request có input + cache_creation > 100.000 token |
 | `unknown_lines` | số | dòng không đọc được hoặc kiểu dòng chưa biết |
-| `truncated` | 1 | chỉ có khi transcript vượt giới hạn đọc (256 MB) |
+| `truncated` | 1 | chỉ có khi transcript vượt giới hạn đọc (256 MB) hoặc đo quá 20 s; dòng > 2 MB bị bỏ qua, đếm vào `unknown_lines` |
 
 Khoá nào không đo được thì vắng, không đoán.
 
