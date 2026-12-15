@@ -169,7 +169,7 @@ class Measure(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         got = session.measure(write(tmp, [prompt("hi")]), SID)
         for key in ("mcp_tools", "mcp_servers", "skills_listed", "max_context_tokens", "first_context_tokens", "duration_s",
-                    "truncated"):
+                    "truncated", "truncated_main", "truncated_subagents"):
             self.assertNotIn(key, got)
         self.assertEqual((got["requests"], got["turns"], got["ratio_source"], got["chars_per_token"]), (0, 1, "fixed_4", 4.0))
 
@@ -203,8 +203,23 @@ class Measure(unittest.TestCase):
     def test_a_transcript_over_the_read_limit_is_marked_truncated(self):
         with mock.patch.object(session, "READ_LIMIT", 100000):
             got = session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID)
-        self.assertEqual(got["truncated"], 1)
+        self.assertEqual((got["truncated"], got["truncated_main"], "truncated_subagents" in got), (1, 1, False))
         self.assertLess(got["requests"], FIXTURE["requests"])
+        self.assertEqual((got["model.claude-haiku-4-5-20251001.requests"]), 2)  # the subagent is still read whole
+
+    def test_the_read_limit_is_per_file_not_for_main_and_subagents_together(self):
+        with mock.patch.object(session, "READ_LIMIT", 900000):  # main 821,353 bytes and subagent 92,451: each fits
+            got = session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID)
+        self.assertEqual(got, FIXTURE)
+
+    def test_bookkeeping_lines_of_real_transcripts_are_not_unknown(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(TRANSCRIPTS, "bookkeeping-lines.jsonl"), encoding="utf-8") as f:
+            bookkeeping = [line.rstrip("\n") for line in f]
+        self.assertEqual(len(bookkeeping), 16)
+        got = session.measure(write(tmp, [prompt("hi")] + bookkeeping + ['{"type": "zz-new-kind"}']), SID)
+        self.assertEqual((got["unknown_lines"], got["turns"]), (1, 1))
 
     def test_only_the_sessions_own_transcript_is_read(self):
         tmp = tempfile.mkdtemp()
@@ -269,7 +284,7 @@ class Measure(unittest.TestCase):
         with mock.patch.object(session, "READ_LIMIT", 64 << 20):
             got = session.measure(path, SID)
         self.assertLess(time.time() - start, 2)
-        self.assertEqual((got["truncated"], got["turns"]), (1, 1))
+        self.assertEqual((got["truncated"], got["truncated_main"], got["turns"]), (1, 1, 1))
 
     def test_the_entry_cap_holds_across_subagent_files(self):
         tmp = tempfile.mkdtemp()
@@ -278,12 +293,13 @@ class Measure(unittest.TestCase):
         subs = [[prompt("x" * 1000)] for _ in range(12)]
         with mock.patch.object(session, "MAX_ENTRIES", 10):
             got = session.measure(write(tmp, main, subagents=subs), SID)
-        self.assertEqual((got["truncated"], got["subagents"], got["ctx.user_prompt.chars"]), (1, 12, 0))
+        self.assertEqual((got["truncated"], got["truncated_main"], got["truncated_subagents"], got["subagents"],
+                          got["ctx.user_prompt.chars"]), (1, 1, 12, 12, 0))
 
     def test_a_measure_past_its_time_stops_and_says_truncated(self):
         with mock.patch.object(session, "MEASURE_SECONDS", -1):
             got = session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID)
-        self.assertEqual((got["truncated"], got["requests"]), (1, 0))
+        self.assertEqual((got["truncated"], got["truncated_main"], got["truncated_subagents"], got["requests"]), (1, 1, 1, 0))
 
     def test_numbers_beyond_int64_are_clamped_in_the_record(self):
         tmp = tempfile.mkdtemp()

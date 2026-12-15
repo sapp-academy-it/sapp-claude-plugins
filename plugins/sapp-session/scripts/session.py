@@ -40,7 +40,7 @@ KNOWN_HEADERS = ("authorization", "x-axiom-dataset", "x-axiom-org-id", "x-api-ke
 AXIOM_HOSTS = ("api.axiom.co", "us-east-1.aws.edge.axiom.co", "eu-central-1.aws.edge.axiom.co")
 CONTEXT_EVENT = "sapp.session_context"
 CONTEXT_EVERY = 1800  # seconds between two context records of a running session (sent at a Stop)
-READ_LIMIT = 256 << 20  # transcript bytes read per measure, subagents included; beyond it the record says truncated
+READ_LIMIT = 256 << 20  # bytes read of each transcript file; beyond it that file is cut (truncated_main, truncated_subagents)
 LINE_LIMIT = 2 << 20  # a longer line, once base64 is dropped, is skipped as unknown (json.loads of `{},{},…` takes ~55x it)
 RAW_LINE_LIMIT = 32 << 20  # a longer line is skipped unread: base64 of a pasted image or a PDF read fits under it
 MEASURE_SECONDS = 20  # a measure stops here and says truncated; the Stop hook is killed at 30 s
@@ -61,8 +61,10 @@ KINDS = ("tool_read", "tool_bash", "tool_search", "tool_web", "tool_mcp", "tool_
 NOT_CONTEXT = ("prompt_snapshot", "hook_success", "command_permissions", "deferred_tools_record", "queued_command")
 NAME_LISTS = ("names", "addedNames", "removedNames", "readdedNames", "wireHiddenNames", "addedTypes", "builtInTypes",
               "removedTypes")  # machine copies of a text the attachment carries too
+# bookkeeping lines Claude Code writes that never enter the context (seen in real transcripts): read past, not unknown
 OTHER_LINES = ("mode", "permission-mode", "atis-latch", "last-prompt", "ai-title", "custom-title", "summary",
-               "file-history-snapshot", "file-history-delta", "queue-operation")
+               "file-history-snapshot", "file-history-delta", "queue-operation", "api-request", "api-request-blob",
+               "api-request-route", "bridge-session", "session-owner", "pr-link", "history-suppression", "frame-link")
 OFF = ("false", "0", "no", "off")
 REMINDER = ("Phiên này chưa có tên. Đặt tên để SAPP thống kê theo phiên: gõ /rename <tên> (dòng lệnh) "
             "hoặc đổi tên phiên trong Claude Code desktop.")
@@ -248,7 +250,7 @@ def size(node):
     return n
 
 
-def lines(path, budget, deadline):
+def lines(path, budget, deadline):  # budget: [bytes left to read of this file]
     """Each line of `path` as bytes with base64 payloads dropped, or None for a line still longer than LINE_LIMIT (skipped);
     budget[0] is what is left to read. OverflowError when the budget or the time (time.monotonic() past `deadline`) runs out."""
     def take(f):
@@ -286,13 +288,14 @@ class Measure:
         self.times = None  # (first, last) of the main transcript
         self.models = set()
         self.steps, self.since = [], 0  # (message id hash, context tokens, input characters before it) of each main request
-        self.truncated = False
+        self.cut_main, self.cut_subs = 0, 0  # the main transcript was cut; subagent transcripts cut or not read
+        self.stopped = False  # the time or the entry cap ran out: no file after this one is read
 
-    def read(self, path, main, budget, deadline):
-        if self.truncated:  # a cap hit in one file holds for the files after it
-            return
+    def read(self, path, main, deadline):
+        if self.stopped:
+            return self.cut(main)
         try:
-            for raw in lines(path, budget, deadline):
+            for raw in lines(path, [READ_LIMIT], deadline):
                 try:
                     d = json.loads(raw)
                     if not isinstance(d, dict):
@@ -300,12 +303,22 @@ class Measure:
                     self.line(d, main and not d.get("isSidechain"))
                 except Exception:
                     self.n["unknown_lines"] += 1
-                if len(self.requests) + len(self.tools) + len(self.paths) + len(self.mcp or ()) > MAX_ENTRIES:
+                if self.entries() > MAX_ENTRIES:
                     raise OverflowError
         except OverflowError:
-            self.truncated = True
+            self.cut(main)
+            self.stopped = time.monotonic() > deadline or self.entries() > MAX_ENTRIES
         except OSError:
             pass
+
+    def cut(self, main):
+        if main:
+            self.cut_main = 1
+        else:
+            self.cut_subs += 1
+
+    def entries(self):
+        return len(self.requests) + len(self.tools) + len(self.paths) + len(self.mcp or ())
 
     def add(self, kind, n, main):
         self.chars[kind] += n
@@ -452,8 +465,12 @@ class Measure:
         a["rereads"] = self.n["rereads"]
         a["cache_breaks"] = sum(r[2] + r[5] > CACHE_BREAK for r in reqs)
         a["unknown_lines"] = self.n["unknown_lines"]
-        if self.truncated:
+        if self.cut_main or self.cut_subs:
             a["truncated"] = 1
+        if self.cut_main:
+            a["truncated_main"] = 1
+        if self.cut_subs:
+            a["truncated_subagents"] = self.cut_subs
         return a
 
 
@@ -468,10 +485,10 @@ def measure(path, session_id):
                           and e.is_file(follow_symlinks=False))
     except OSError:
         subs = []
-    m, budget, deadline = Measure(), [READ_LIMIT], time.monotonic() + MEASURE_SECONDS
-    m.read(path, True, budget, deadline)
+    m, deadline = Measure(), time.monotonic() + MEASURE_SECONDS
+    m.read(path, True, deadline)
     for sub in subs:
-        m.read(sub, False, budget, deadline)
+        m.read(sub, False, deadline)
     return m.attributes(session_id, len(subs))
 
 

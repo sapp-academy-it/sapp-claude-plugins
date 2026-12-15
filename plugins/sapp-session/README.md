@@ -33,8 +33,10 @@ Telemetry của Claude Code cho biết mỗi yêu cầu tốn bao nhiêu token, 
 | `big_mcp` | kết quả công cụ MCP trên 10.000 ký tự |
 | `rereads` | lần đọc lại một tệp đã đọc trong phiên |
 | `cache_breaks` | yêu cầu có trên 100.000 token không đọc từ cache |
-| `unknown_lines` | dòng transcript không đọc được, kiểu dòng chưa biết, hoặc quá dài (trên 32 MB, hay trên 2 MB sau khi bỏ dữ liệu base64 của ảnh và tài liệu) |
-| `truncated` | `1` khi transcript cùng subagent vượt 256 MB, đo quá 20 giây, hoặc có hơn 500.000 yêu cầu, lời gọi công cụ, tệp đọc và tên MCP: phần sau không được đếm |
+| `unknown_lines` | dòng transcript không đọc được, kiểu dòng chưa biết (các dòng sổ sách của Claude Code như `api-request`, `queue-operation`, `pr-link`… được đọc qua, không tính), hoặc quá dài (trên 32 MB, hay trên 2 MB sau khi bỏ dữ liệu base64 của ảnh và tài liệu) |
+| `truncated` | `1` khi có phần không được đếm: một tệp transcript (phiên chính hay một subagent) vượt 256 MB thì phần sau của tệp đó bị bỏ; đo quá 20 giây, hoặc giữ hơn 500.000 yêu cầu, lời gọi công cụ, tệp đọc và tên MCP, thì phần còn lại và mọi tệp sau bị bỏ |
+| `truncated_main` | `1` khi transcript phiên chính bị cắt |
+| `truncated_subagents` | số transcript subagent bị cắt hoặc không được đọc |
 
 Các loại của `ctx.<loại>`: `tool_read` (Read), `tool_bash` (Bash, PowerShell), `tool_search` (Grep, Glob, LS), `tool_web` (WebFetch, WebSearch), `tool_mcp` (công cụ MCP), `tool_other` (công cụ khác, cả kết quả subagent và skill), `user_prompt` (câu người dùng gõ), `claude_text` (chữ Claude viết và đầu vào các lời gọi công cụ; không tính thinking, transcript không giữ chữ của nó), `attachment` (phụ lục và nhắc hệ thống Claude Code chèn vào), `skill` (thân skill đã nạp), `compact_summary` (tóm tắt khi nén). Ảnh và tài liệu (dữ liệu base64) không được tính. Một khoá không đo được thì vắng mặt, không phải số 0.
 

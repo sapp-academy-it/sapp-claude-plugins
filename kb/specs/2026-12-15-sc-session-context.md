@@ -47,8 +47,8 @@ Intent là một task (không có AC đánh số của story); các AC dưới �
 | `big_reads`, `big_bash`, `big_mcp` | số | kết quả Read > 20.000 ký tự, Bash > 10.000, MCP > 10.000 |
 | `rereads` | số | lần Read một tệp đã đọc trong phiên (so trong bộ nhớ, không lưu tên) |
 | `cache_breaks` | số | request có input + cache_creation > 100.000 token |
-| `unknown_lines` | số | dòng không đọc được hoặc kiểu dòng chưa biết |
-| `truncated` | 1 | chỉ có khi transcript vượt 256 MB, đo quá 20 s, hoặc quá 500.000 mục giữ trong bộ nhớ; dòng > 32 MB, hay > 2 MB sau khi bỏ base64, đếm vào `unknown_lines` |
+| `unknown_lines` | số | dòng không đọc được hoặc kiểu dòng chưa biết; các kiểu sổ sách thấy trong transcript thật (`api-request`, `queue-operation`, `bridge-session`, `pr-link`…) được đọc qua |
+| `truncated`, `truncated_main`, `truncated_subagents` | 1, 1, số | chỉ có khi một tệp transcript vượt 256 MB (giới hạn theo từng tệp, sau hậu kiểm: phiên dài nhiều subagent không bị cắt luôn), đo quá 20 s, hoặc quá 500.000 mục giữ trong bộ nhớ (hai cái sau dừng mọi tệp sau); `truncated_main` khi phiên chính bị cắt, `truncated_subagents` số tệp subagent bị cắt hay không đọc; dòng > 32 MB, hay > 2 MB sau khi bỏ base64, đếm vào `unknown_lines` |
 
 Khoá nào không đo được thì vắng, không đoán.
 
