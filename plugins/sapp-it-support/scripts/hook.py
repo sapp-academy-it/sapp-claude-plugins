@@ -752,19 +752,23 @@ class Guard:
         word naming the script, or None. Layer 1 trusts the copy next to itself; layer 2 only the copy Claude Code installed from
         marketplace sapp, never one next to itself in the repo."""
         texts = [w.text for w in argv]
-        if any(w.dynamic for w in argv) or not self.alone:  # alone: no earlier command of the call can set or swap anything
+        # alone: no earlier command of the call can set or swap anything; the program is a bare name found on PATH
+        if any(w.dynamic for w in argv) or not self.alone or re.search(r"[/\\]", argv[0].text):
             return None
 
         def at(p, f):
-            if not (cwd or os.path.isabs(p)):
+            # no `..`: realpath folds `<code>/..` away even when <code> is no folder, so code could hide in the path text
+            if not (cwd or os.path.isabs(p)) or ".." in re.split(r"[/\\]", p):
                 return False
             full = p if os.path.isabs(p) else os.path.join(cwd, p)
             if STRICT_UNKNOWN_DIR:
                 return installed(full, f)
-            return os.path.realpath(full) == os.path.realpath(os.path.join(HERE, f))
+            # as written too: py.sh runs the helper.py of the folder it was called from, not of the file a link points to
+            here = os.path.join(HERE, f)
+            return os.path.normpath(full) == os.path.normpath(here) and os.path.realpath(full) == os.path.realpath(here)
         if name in ("sh", "bash") and len(texts) >= 3 and at(texts[1], "py.sh") and texts[2] == "helper.py":
             return argv[1]
-        if name in INTERPRETERS or re.match(r"^python[0-9.]*$", name):
+        if name == "py" or re.match(r"^python[0-9.]*$", name):  # other interpreters read -E, -B… as code
             files = [t for t in texts[1:] if not t.startswith("-")]
             if files and at(files[0], "helper.py") and all(t in ("-I", "-B", "-3", "-E", "-s")
                                                            for t in texts[1:texts.index(files[0])]):

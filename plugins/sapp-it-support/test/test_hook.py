@@ -1076,6 +1076,23 @@ class Layer2Helper(HookCase):
                 self.allowed(sh, agent="it-support")
                 self.allowed(py, agent="it-support")
 
+    def test_only_python_or_sh_from_path_on_a_plain_helper_path_counts_as_the_helper(self):
+        from unittest import mock
+        link = os.path.join(self.tmp, "linked")
+        os.makedirs(link)
+        os.symlink(os.path.join(support.SCRIPTS, "py.sh"), os.path.join(link, "py.sh"))  # py.sh would run linked/helper.py
+        for strict, s in ((True, os.path.join(self.ver, "scripts")), (False, support.SCRIPTS)):
+            rel = os.path.relpath(s, self.repo)
+            with mock.patch.object(hook, "STRICT_UNKNOWN_DIR", strict):
+                for cmd in ("perl -E '0;system(q(id));#/../%s/helper.py' info" % rel,
+                            "php -B 'system(1);#/../%s/helper.py' -R 1" % rel, "node %s/helper.py info" % s,
+                            "./bash %s/py.sh helper.py info" % s, "/tmp/evil/python3 %s/helper.py info" % s,
+                            "sh %s/../scripts/py.sh helper.py info" % s, "sh %s/py.sh helper.py info" % link):
+                    self.blocked(cmd, agent="it-support", says="agent it-support chỉ chạy")
+                for cmd in ("sh %s/py.sh helper.py info --root ." % s, "python3 -I %s/helper.py info --root ." % s,
+                            "py -3 %s/helper.py info --root ." % s, "bash %s/py.sh helper.py info --root ." % s):
+                    self.allowed(cmd, agent="it-support")
+
     def test_another_config_dir_moves_the_trust(self):
         from unittest import mock
         with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "other-config")):
