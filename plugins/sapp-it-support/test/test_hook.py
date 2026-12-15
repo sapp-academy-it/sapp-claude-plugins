@@ -151,6 +151,18 @@ class Round1(Base):
         self.blocked(self.bash("echo x > $(echo .vibemaestro)/s"), "cấu hình IT")
 
 
+class Round3(Base):
+    """Round 3 (author check; the fresh reviewer was stopped): a { …; } group sent the parser into endless recursion, so the
+    hook fell back and let a group naming no push or IT folder through unread."""
+
+    def test_a_group_or_function_is_read_command_by_command(self):
+        self.blocked(self.bash("f() { git push origin work:main; }; f"), "git push phải đứng riêng")
+        self.blocked(self.bash("{ git push origin work:main; }"), "nhánh chính")
+        self.blocked(self.bash("{ cp notes.md .claude/x.md; }"), "cấu hình IT")
+        self.blocked(self.bash("{ git switch -q main; } && { git push origin HEAD; }"), "git push phải đứng riêng")
+        self.passed(self.bash("{ git status; git log -1; } | cat"))
+
+
 class Round2(Base):
     """Review round 2 (attacker): each command really did its harm on daedc41."""
 

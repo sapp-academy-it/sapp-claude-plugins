@@ -820,7 +820,7 @@ class Parser:
         st = {"words": [], "redirects": [], "w": None, "op": None}
 
         def end_word():
-            w = st["w"]
+            w, st["w"] = st["w"], None
             if w is not None:
                 if st["op"]:
                     st["redirects"].append((st["op"], w))
@@ -829,7 +829,6 @@ class Parser:
                     end_seg()
                 else:
                     st["words"].append(w)
-                st["w"] = None
 
         def end_seg():
             end_word()
