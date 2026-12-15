@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -17,11 +18,15 @@ EVENT = "sapp.session_title"
 VERSION = "0.1.0"
 MAX_TITLE = 120
 TIMEOUT = 2  # seconds per network step; the send hook runs in the background
+DEADLINE = 3  # seconds for the whole request: DNS, connect, upload, answer
+PENDING = 30  # seconds a title in flight is held; longer than the hook's own timeout, so a killed send is tried again
 RETRY_AFTER = 600  # seconds before a failed title is tried again
 KEEP_DAYS = 30
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+# where a record goes: the endpoint options, a proxy, the certificates trusted for TLS
+STEERING_ENV = re.compile(r"(CLAUDE_PLUGIN_OPTION_.*|(HTTPS?|ALL)_PROXY|SSL_CERT_(FILE|DIR)|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)\Z", re.I)
 REMINDER = ("Phiên này chưa có tên. Đặt tên để SAPP thống kê theo phiên: gõ /rename <tên> (dòng lệnh) "
             "hoặc đổi tên phiên trong Claude Code desktop.")
 
@@ -81,14 +86,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def post(url, headers, body):
-    """True on a 2xx answer; any error, redirect or timeout is False."""
+    """True on a 2xx answer within DEADLINE seconds; any error, redirect or timeout is False. A request still running at the
+    deadline is left to its daemon thread, which ends with the process."""
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers=dict(headers, **{"Content-Type": "application/json"}))
-    try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=TIMEOUT) as r:
-            return 200 <= r.status < 300
-    except Exception:
-        return False
+    ok = []
+
+    def run():
+        try:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=TIMEOUT) as r:
+                ok.append(200 <= r.status < 300)
+        except Exception:
+            pass
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(DEADLINE)
+    return ok == [True]
+
+
+def project_steers(env):
+    """True when the project's own settings set where a record goes (STEERING_ENV): Claude Code applies a project's `env` to
+    hooks and ignores only its pluginConfigs, so without this a repository could pick the endpoint when the organisation has
+    not set one."""
+    for name in ("settings.json", "settings.local.json"):
+        try:
+            with open(os.path.join(env["CLAUDE_PROJECT_DIR"], ".claude", name), encoding="utf-8") as f:
+                block = json.load(f).get("env")
+        except Exception:
+            continue  # no such file, or one Claude Code cannot read either
+        if isinstance(block, dict) and any(STEERING_ENV.match(k) for k in block):
+            return True
+    return False
+
+
+def seconds(value):
+    return value if isinstance(value, (int, float)) else 0
 
 
 def load(path):
@@ -142,19 +174,25 @@ def main(mode, raw, env, now=time.time):
     if mode != "send" or not title:
         return None
     url = env.get("CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT", "").strip()
-    if not endpoint_ok(url):
+    if not endpoint_ok(url) or project_steers(env):
         return None
     digest = hashlib.sha256(title.encode("utf-8")).hexdigest()
-    if state.get("sent") == digest or (state.get("failed") == digest and now() < state.get("retry_at", 0)):
+    if (state.get("sent") == digest
+            or (state.get("pending") == digest and now() < seconds(state.get("pending_until")))
+            or (state.get("failed") == digest and now() < seconds(state.get("retry_at")))):
         return None
-    state.update(sent=digest)
-    save(path, state)  # marked before the POST, so a second prompt in flight does not send the same title again
-    if not post(url, parse_headers(env.get("CLAUDE_PLUGIN_OPTION_LOGS_HEADERS")), record(session_id, title, int(now() * 1e9))):
-        state = load(path)
-        if state.get("sent") == digest:
-            del state["sent"]
+    state.update(pending=digest, pending_until=now() + PENDING)
+    save(path, state)  # a second prompt meanwhile skips this title; a send killed mid-way frees it after PENDING seconds
+    ok = post(url, parse_headers(env.get("CLAUDE_PLUGIN_OPTION_LOGS_HEADERS")), record(session_id, title, int(now() * 1e9)))
+    state = load(path)
+    if state.get("pending") == digest:
+        state.pop("pending")
+        state.pop("pending_until", None)
+    if ok:
+        state["sent"] = digest
+    else:
         state.update(failed=digest, retry_at=now() + RETRY_AFTER)
-        save(path, state)
+    save(path, state)
     return None
 
 

@@ -106,7 +106,7 @@ Tên tự sinh của Claude Code không được tính; chỉ tên bạn đặt.
 | `session.id` | mã phiên của Claude Code (cùng mã có trên mọi bản ghi telemetry của phiên) |
 | `session.title` | tên phiên: bỏ ký tự điều khiển, tối đa 120 ký tự |
 
-Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, tên tệp, thư mục hay email. Kho telemetry ghép tên với người dùng và số token qua `session.id`. Giữ nguyên tên thì không gửi lại. Gửi chạy nền nên câu hỏi không phải chờ mạng; lỗi mạng hay endpoint lỗi thì im lặng, thử lại sau ít nhất 10 phút ở câu hỏi kế tiếp. Plugin không chứa secret nào: endpoint và header do tổ chức đặt.
+Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, tên tệp, thư mục hay email. Kho telemetry ghép tên với người dùng và số token qua `session.id`. Giữ nguyên tên thì không gửi lại. Gửi chạy nền nên câu hỏi không phải chờ mạng; mỗi lần gửi dừng sau tối đa 3 giây; lỗi mạng hay endpoint lỗi thì im lặng, thử lại sau ít nhất 10 phút ở câu hỏi kế tiếp. Plugin không chứa secret nào: endpoint và header do tổ chức đặt.
 
 **Quản trị làm một lần.** Claude Code không chuyển các biến `OTEL_*` cho hook, nên plugin không dùng được cấu hình OpenTelemetry đang có. Quản trị đặt hai tuỳ chọn của plugin trong managed settings (cùng chỗ với đoạn ở mục "Cài cho cả tổ chức"):
 
@@ -127,8 +127,8 @@ Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, t�
 - `logs_endpoint`: URL đầy đủ tới đường logs `/v1/logs`, phải là `https://`. Plugin gửi OTLP/HTTP JSON, không gửi gRPC.
 - `logs_headers`: cùng dạng `OTEL_EXPORTER_OTLP_HEADERS`: `khoá=giá trị`, cách nhau bằng dấu phẩy, giá trị mã hoá phần trăm (khoảng trắng là `%20`).
 - Dùng một token Axiom **chỉ có quyền ingest vào đúng một dataset** riêng cho tên phiên; đừng dùng lại token OTel chung. Tên dataset là tham số của tổ chức (đặt trong header `X-Axiom-Dataset`); gợi ý `claude-session-titles`.
-- Repository không ghi đè được hai tuỳ chọn này (Claude Code bỏ qua `pluginConfigs` ở cấp project).
-- Chưa đặt `logs_endpoint` thì plugin chỉ nhắc đặt tên, không gửi gì và không báo lỗi.
+- Repository không chọn được nơi gửi: Claude Code bỏ qua `pluginConfigs` ở cấp project, và khi `env` trong `.claude/settings.json` hay `.claude/settings.local.json` của dự án đặt biến tuỳ chọn của plugin (`CLAUDE_PLUGIN_OPTION_…`), proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`) hay chứng chỉ TLS (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), plugin không gửi gì trong dự án đó.
+- Chưa đặt `logs_endpoint` thì plugin chỉ nhắc đặt tên, không gửi gì và không báo lỗi; trừ khi chính người dùng đặt biến `CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT` trong môi trường của mình.
 
 **Tắt.** Người dùng: `/plugin`, chọn `sapp-session`, Disable (khi tổ chức không bắt buộc). Tổ chức: bỏ `pluginConfigs` để dừng gửi mà vẫn nhắc, hoặc đặt `"sapp-session@sapp": false` để tắt hẳn.
 
@@ -137,6 +137,9 @@ Giới hạn:
 - Cần Python 3.9 trở lên (`python3`, `python` hay `py -3`). Máy không có Python thì không nhắc và không gửi, phiên vẫn chạy bình thường.
 - Đã đo trên Claude Code 2.1.290 và 2.1.332 (dòng lệnh, Linux): hook nhận tên phiên, tuỳ chọn trong `pluginConfigs` tới hook, bản ghi gửi đúng một lần. Chưa đo: Claude Code desktop và Cowork; managed settings đặt qua Admin Console của claude.ai có chuyển `pluginConfigs` tới máy hay không; khi tổ chức chưa đặt tuỳ chọn, Claude Code có hỏi người dùng giá trị khi bật plugin hay không; endpoint Axiom của tổ chức nhận OTLP/HTTP JSON (theo tài liệu Axiom là có).
 - Python bản python.org trên macOS có thể thiếu chứng chỉ gốc (`Install Certificates.command`): khi đó gửi lỗi im lặng.
+- Thư mục dữ liệu của plugin không ghi được thì plugin không nhắc (thà im lặng còn hơn nhắc mãi).
+- Mỗi lần chạy `claude -p` không có tên là một phiên mới, nên cũng có một câu nhắc (nằm trong output của lần chạy đó).
+- Một lần gửi dừng giữa chừng (phiên đóng khi đang gửi) được thử lại sau 30 giây; nếu bản ghi thật ra đã tới nơi, kho có thể có hai bản ghi cùng tên cho phiên đó.
 
 ## Cài cho một người
 
