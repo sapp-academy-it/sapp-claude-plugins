@@ -118,3 +118,61 @@ class RepoCase(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "setup")
         git(self.repo, "push", "-q", "origin", "main")
+
+
+with open(os.path.join(PLUGIN, ".claude-plugin", "plugin.json")) as f:
+    VERSION = json.load(f)["version"]
+AGENT = "sapp-it-support:it-support"
+
+
+class Installed(RepoCase):
+    """self.repo is a marked department repo; the plugin sits where Claude Code installs it
+    (<config dir>/plugins/cache/sapp/sapp-it-support/<version>/) under a fake HOME, and the hook starts the way hooks.json starts
+    it (sh <plugin>/scripts/py.sh, the PreToolUse JSON on stdin). CONFIG_DIR: a config dir not named .claude, set through
+    CLAUDE_CONFIG_DIR."""
+
+    CONFIG_DIR = None
+
+    def setUp(self):
+        super().setUp()
+        self.install()
+        self.home = os.path.join(self.tmp, "home")
+        self.conf = os.path.join(self.tmp, self.CONFIG_DIR) if self.CONFIG_DIR else os.path.join(self.home, ".claude")
+        self.plugin = os.path.join(self.conf, "plugins", "cache", "sapp", "sapp-it-support", VERSION)
+        for part in ("scripts", "hooks", ".claude-plugin"):
+            shutil.copytree(os.path.join(PLUGIN, part), os.path.join(self.plugin, part),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        os.makedirs(self.home, exist_ok=True)
+        self.env = dict(os.environ, HOME=self.home)
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        if self.CONFIG_DIR:
+            self.env["CLAUDE_CONFIG_DIR"] = self.conf
+        with open(os.path.join(PLUGIN, "hooks", "hooks.json")) as f:
+            entry = json.load(f)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.hook_cmd = entry.replace("${CLAUDE_PLUGIN_ROOT}", self.plugin)
+
+    def hook(self, tool, tool_input, cwd=None, agent=None):
+        """(exit code, stdout, stderr) of the installed hook judging one tool call (of the it-support agent with agent=True)."""
+        d = fixture_json("hook", "bash-agent.json" if agent else "bash.json")
+        d.update(tool_name=tool, tool_input=tool_input, cwd=cwd or self.repo)
+        p = subprocess.run(["sh", "-c", self.hook_cmd], input=json.dumps(d), capture_output=True, text=True, env=self.env)
+        return p.returncode, p.stdout, p.stderr.strip()
+
+    def bash(self, cmd, cwd=None, agent=None):
+        rc, out, err = self.hook("Bash", {"command": cmd, "description": "x"}, cwd, agent)
+        return rc, err
+
+    def write(self, path, cwd=None):
+        rc, out, err = self.hook("Write", {"file_path": path, "content": "x"}, cwd)
+        return rc, err
+
+    def blocked(self, got, words):
+        """A block: exit 2, nothing on stdout, one stderr line holding words."""
+        rc, err = got
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(len(err.splitlines()), 1, err)
+        self.assertTrue(err.startswith("Rào IT chặn: "), err)
+        self.assertIn(words, err)
+
+    def passed(self, got):
+        self.assertEqual(got, (0, ""))

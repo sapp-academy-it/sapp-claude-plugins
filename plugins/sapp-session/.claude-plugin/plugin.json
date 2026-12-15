@@ -1,7 +1,7 @@
 {
   "name": "sapp-session",
-  "version": "0.1.1",
-  "description": "Nhắc đặt tên phiên Claude Code và gửi tên phiên (cùng mã phiên) vào telemetry của tổ chức, để xem danh sách phiên có tên và số token mỗi phiên",
+  "version": "0.2.0",
+  "description": "Nhắc đặt tên phiên Claude Code; gửi tên phiên và số liệu ngữ cảnh mỗi phiên (chỉ con số, cùng mã phiên) vào telemetry của tổ chức, để xem danh sách phiên, số token và vì sao một phiên tốn token",
   "author": {
     "name": "SAPP IT Department"
   },
@@ -16,6 +16,12 @@
       "title": "Header gửi kèm",
       "description": "Quản trị tổ chức đặt sẵn qua managed settings, cùng giá trị OTEL_EXPORTER_OTLP_HEADERS đang dùng: khoa=gia-tri, cách nhau bằng dấu phẩy, giá trị mã hoá phần trăm.",
       "sensitive": true
+    },
+    "context_metrics": {
+      "type": "boolean",
+      "title": "Gửi số liệu ngữ cảnh mỗi phiên",
+      "description": "Mặc định bật: mỗi phiên gửi một bản ghi chỉ có con số (token, số lượt, ngữ cảnh chia theo loại) tới cùng endpoint. Đặt false để không đọc transcript và không gửi.",
+      "default": true
     }
   }
 }

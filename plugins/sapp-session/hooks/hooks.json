@@ -1,5 +1,5 @@
 {
-  "description": "sapp-session: nhắc đặt tên phiên chưa có tên (một lần mỗi phiên); gửi mã phiên và tên phiên tới endpoint tổ chức đặt trong tuỳ chọn của plugin, chạy nền. Lỗi của chính hook thì im lặng cho qua.",
+  "description": "sapp-session: nhắc đặt tên phiên chưa có tên (một lần mỗi phiên); gửi mã phiên và tên phiên, và số liệu ngữ cảnh của phiên (chỉ con số), tới endpoint tổ chức đặt trong tuỳ chọn của plugin, chạy nền. Lỗi của chính hook thì im lặng cho qua.",
   "hooks": {
     "SessionStart": [
       {
@@ -26,6 +26,29 @@
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/py.sh\" send",
             "async": true,
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/py.sh\" context",
+            "async": true,
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/py.sh\" context",
+            "timeout": 3
           }
         ]
       }

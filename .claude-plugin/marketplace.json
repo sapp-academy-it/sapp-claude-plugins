@@ -12,12 +12,13 @@
     {
       "name": "sapp-it-support",
       "source": "./plugins/sapp-it-support",
-      "description": "Hỗ trợ Git và GitHub cho mọi nhân viên SAPP: agent it-support lưu việc, gửi PR, merge PR thường và chuyển PR cần IT duyệt cho IT; luật đóng góp và an toàn dữ liệu; chặn lưu mật khẩu, khoá, file quá lớn"
+      "version": "0.2.0",
+      "description": "Hỗ trợ Git và GitHub cho mọi nhân viên SAPP ở mọi môi trường: agent it-support lưu việc, gửi PR, merge PR thường và chuyển PR cần IT duyệt cho IT; luật đóng góp và an toàn dữ liệu; trong repo IT đã cài, chặn đẩy lên nhánh chính, sửa cấu hình IT, lưu mật khẩu và merge PR vùng IT"
     },
     {
       "name": "sapp-session",
       "source": "./plugins/sapp-session",
-      "description": "Nhắc đặt tên phiên Claude Code (một lần mỗi phiên) và gửi tên phiên cùng mã phiên vào telemetry của tổ chức, để xem danh sách phiên có tên và số token mỗi phiên"
+      "description": "Nhắc đặt tên phiên Claude Code (một lần mỗi phiên); gửi tên phiên và số liệu ngữ cảnh mỗi phiên (chỉ con số) cùng mã phiên vào telemetry của tổ chức, để xem danh sách phiên, số token và vì sao một phiên tốn token"
     }
   ],
   "metadata": {

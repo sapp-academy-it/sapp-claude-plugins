@@ -5,14 +5,20 @@
 dir=$(dirname "$0")
 mode=$1
 input=$(cat)
+key=
 if [ "$mode" = send ]; then
   # runs on every prompt: start no Python unless the session has a custom title (the endpoint is checked below)
   case "$input" in *'"session_title"'*) ;; *) exit 0 ;; esac
-  if [ -z "$CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT" ]; then
-    # no endpoint: Python records no_endpoint once per session; once the state file says so, the next prompts start no Python
-    sid=$(printf '%s' "$input" | sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p')
-    [ -n "$sid" ] && grep -qs '"reason": "no_endpoint"' "$CLAUDE_PLUGIN_DATA/sessions/$sid.json" && exit 0
-  fi
+  key=reason
+elif [ "$mode" = context ]; then
+  # runs on every Stop: the organisation turned the context record off, nothing to do
+  case "$CLAUDE_PLUGIN_OPTION_CONTEXT_METRICS" in [Ff][Aa][Ll][Ss][Ee]|0|[Nn][Oo]|[Oo][Ff][Ff]) exit 0 ;; esac
+  key=context_reason
+fi
+if [ -n "$key" ] && [ -z "$CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT" ]; then
+  # no endpoint: Python records no_endpoint once per session; once the state file says so, the next hooks start no Python
+  sid=$(printf '%s' "$input" | sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p')
+  [ -n "$sid" ] && grep -qs "\"$key\": \"no_endpoint\"" "$CLAUDE_PLUGIN_DATA/sessions/$sid.json" && exit 0
 fi
 for py in python3 python "py -3"; do
   # $py is unquoted on purpose: "py -3" is a program and its argument
