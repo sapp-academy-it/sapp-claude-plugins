@@ -10,6 +10,10 @@ Mọi việc ghi Git/GitHub là một lệnh `git` hay `gh` viết thẳng (hook
 file và in bước tiếp: dòng 1 là kết luận, dòng `say:` là câu cho người dùng. Không dùng `$X`, `$(…)`, backtick, heredoc; thay chữ
 trong `<…>` bằng giá trị thật, đặt trong nháy kép, không có dấu `"`, `$` hay backtick bên trong.
 
+Mọi lệnh GitHub là `gh api` REST trên `repos/<P>/…` (`P` ở bước chuẩn bị): đó là đường bình thường, không phải đường vòng. Phiên
+claude.ai/code trên cloud không có GraphQL, nên `gh pr …` và `gh repo view` không chạy ở đó; hook chỉ cho các lệnh ghi đúng như dưới
+đây, trên đúng repo `P`. `<chủ>` là phần trước dấu `/` của `P`.
+
 Script trợ giúp (gọi là `HELPER` dưới đây): `sh "${CLAUDE_PLUGIN_ROOT}/scripts/py.sh" helper.py`. Nếu dòng này còn nguyên chữ
 `${CLAUDE_PLUGIN_ROOT}`, tìm đường dẫn thật bằng `ls ~/.claude/plugins/cache/sapp/sapp-it-support/*/scripts/py.sh` rồi dùng nó.
 
@@ -20,13 +24,15 @@ Script trợ giúp (gọi là `HELPER` dưới đây): `sh "${CLAUDE_PLUGIN_ROOT
 2. `cd "<R>"`
 3. `git rev-parse --git-path sapp-it-support` → thư mục tạm `T` (nằm trong `.git`, không bao giờ bị lưu); `mkdir -p "<T>"`.
 4. `git symbolic-ref --short -q refs/remotes/origin/HEAD` → `O` (có thể rỗng).
-5. `HELPER info --root "<R>" --remote-head "<O>"` → `main` (nhánh chính `M`), `it_contact`, `language`. Trả lời bằng `language`.
-6. `git branch --show-current` → nhánh hiện tại `B` (rỗng: không ở nhánh nào).
+5. `git config --get remote.origin.url` → `U`.
+6. `HELPER info --root "<R>" --remote-head "<O>" --origin "<U>"` → `main` (nhánh chính `M`), `repo` (`P`), `it_contact`, `language`.
+   Trả lời bằng `language`. `P` rỗng: repo này không có origin trên GitHub; báo nhắn IT qua `it_contact`, dừng.
+7. `git branch --show-current` → nhánh hiện tại `B` (rỗng: không ở nhánh nào).
 
 ## Lưu việc ("lưu việc giúp tôi", "lưu lại")
 
 1. `git status --porcelain=v1 -z --untracked-files=all > "<T>/status"`
-2. Khi `B` khác rỗng và khác `M`: `gh pr list --head "<B>" --state all --json number,state,url,labels > "<T>/prs.json"`
+2. Khi `B` khác rỗng và khác `M`: `gh api "repos/<P>/pulls?head=<chủ>:<B>&state=all&per_page=100" > "<T>/prs.json"`
 3. `HELPER save --root "<R>" --branch "<B>" --main "<M>" --status "<T>/status"` (thêm `--prs "<T>/prs.json"` khi có bước 2)
    - `nothing` hay `conflict …`: trả câu `say:`, dừng.
    - `new-branch …`: `git fetch origin "<M>"`; `HELPER branch-name --topic "<tên việc>"` → `N`; `git switch -c "<N>" "origin/<M>"`
@@ -44,24 +50,30 @@ Script trợ giúp (gọi là `HELPER` dưới đây): `sh "${CLAUDE_PLUGIN_ROOT
 3. `git diff --name-only -z --no-renames "origin/<M>...HEAD" > "<T>/paths"`
 4. `HELPER prepare-pr --root "<R>" --paths "<T>/paths" --summary "<tóm tắt việc>" --body-out "<T>/body.md" --comment-out "<T>/comment.md"`
    → `normal` hay `dangerous`.
-5. `gh pr list --head "<B>" --state open --json number,url` → có PR mở thì dùng số đó; không có:
-   `gh pr create --base "<M>" --head "<B>" --title "<tiêu đề ngắn>" --body-file "<T>/body.md"`, rồi đọc số PR từ link in ra.
-6. `dangerous`: `gh label create can-it-duyet --color D93F0B --description "Cần IT duyệt" --force`, rồi
-   `gh pr edit <số> --add-label can-it-duyet`, rồi (chỉ khi PR vừa tạo ở bước 5) `gh pr comment <số> --body-file "<T>/comment.md"`.
+5. `gh api "repos/<P>/pulls?head=<chủ>:<B>&state=open" --jq ".[].html_url"` → link PR đang mở; rỗng thì tạo:
+   `gh api "repos/<P>/pulls" -f "base=<M>" -f "head=<B>" -f "title=<tiêu đề ngắn>" -F "body=@<T>/body.md" --jq ".html_url"`.
+   Số PR là phần cuối của link.
+6. `dangerous`: `gh api "repos/<P>/issues/<số>/labels" -f "labels[]=can-it-duyet"`, rồi (chỉ khi PR vừa tạo ở bước 5)
+   `gh api "repos/<P>/issues/<số>/comments" -F "body=@<T>/comment.md"`.
 7. Trả câu `say:` kèm link PR. Giải thích: PR là đề nghị đưa phần việc này vào bản chính.
 
 ## Kiểm tra và merge ("kiểm tra và merge", "đưa vào bản chính")
 
 1. `B` rỗng hay bằng `M`: báo chưa có PR, dừng.
 2. `git fetch origin "<M>"`
-3. `gh pr view "<B>" --json number,url,state,headRefOid,mergeable,labels > "<T>/view.json"`
-4. `git rev-parse HEAD` → `H`.
-5. `git diff --name-only -z --no-renames "origin/<M>...HEAD" > "<T>/paths"`
-6. `gh pr checks "<B>" --json name,bucket > "<T>/checks.json" 2>&1`
-7. `HELPER merge-plan --root "<R>" --view "<T>/view.json" --checks "<T>/checks.json" --paths "<T>/paths" --local-head "<H>" --comment-out "<T>/comment.md"`
-   - `merge <sha>`: `gh pr merge <số> --squash --delete-branch --match-head-commit <sha>`, rồi `git switch "<M>"` và
-     `git pull --ff-only origin "<M>"`. Báo đã đưa vào bản chính và máy đã về bản chính mới nhất.
-   - `wait-it call-it`: làm bước 6 của "Gửi lên" với `--body-file "<T>/comment.md"` cho bình luận; trả câu `say:`.
+3. `gh api "repos/<P>/pulls?head=<chủ>:<B>&state=open" --jq ".[].number"` → số PR `N`. Rỗng: báo nhánh này chưa có PR đang mở,
+   nói "gửi lên" trước; dừng.
+4. `gh api "repos/<P>/pulls/<N>" > "<T>/view.json"`
+5. `git rev-parse HEAD` → `H`.
+6. `git diff --name-only -z --no-renames "origin/<M>...HEAD" > "<T>/paths"`
+7. `gh api "repos/<P>/commits/<H>/check-runs?per_page=100" > "<T>/checks.json"`, rồi
+   `gh api "repos/<P>/commits/<H>/status" > "<T>/statuses.json"`
+8. `HELPER merge-plan --root "<R>" --view "<T>/view.json" --checks "<T>/checks.json" --statuses "<T>/statuses.json" --paths "<T>/paths" --local-head "<H>" --comment-out "<T>/comment.md"`
+   - `merge <sha>`: `gh api -X PUT "repos/<P>/pulls/<N>/merge" -f "merge_method=squash" -f "sha=<sha>"`, rồi `git switch "<M>"`
+     và `git pull --ff-only origin "<M>"`. Báo đã đưa vào bản chính và máy đã về bản chính mới nhất. Nhánh làm việc trên GitHub
+     ở lại (hook không cho xoá nhánh); việc đó vô hại.
+   - `wait-it call-it`: `gh api "repos/<P>/issues/<N>/labels" -f "labels[]=can-it-duyet"`, rồi
+     `gh api "repos/<P>/issues/<N>/comments" -F "body=@<T>/comment.md"`; trả câu `say:`.
    - mọi kết luận khác (`wait-it`, `checks-fail`, `checks-wait`, `conflict`, `unknown`, `send-first`, `not-open`): trả câu `say:`.
 
 ## Làm việc khác trong lúc chờ IT ("tôi muốn làm việc khác", "việc mới")
@@ -79,15 +91,16 @@ Script trợ giúp (gọi là `HELPER` dưới đây): `sh "${CLAUDE_PLUGIN_ROOT
 
 ## Kiểm tra lỗi ("bị lỗi", "gửi không được", "bị chặn")
 
-Chạy lần lượt, mỗi lệnh một lần: `git --version`, `gh --version`, `gh auth status`, `gh repo view --json viewerPermission`,
-`claude --version`, `git status`. Đọc kết quả:
+Chạy lần lượt, mỗi lệnh một lần: `git --version`, `gh --version`, `gh api "repos/<P>" --jq ".permissions"`, `claude --version`,
+`git status`. Đọc kết quả:
 
 | Thấy | Nói |
 | :--- | :--- |
 | không có `git` hay `gh` | cần cài Git (https://git-scm.com/downloads) hay GitHub CLI (https://cli.github.com); nhắn IT nếu cần |
-| `gh auth status` lỗi | chưa đăng nhập GitHub: chạy `gh auth login` trong terminal (GitHub.com, HTTPS, đăng nhập bằng trình duyệt) |
-| `viewerPermission` là `READ` hay `TRIAGE` | tài khoản chỉ được xem repo này; nhắn IT qua `it_contact` xin quyền ghi |
-| `viewerPermission` rỗng | không xác định được quyền; nếu gửi lên bị từ chối, nhắn IT |
+| `gh api` báo `401`, `Bad credentials` hay bảo chạy `gh auth login` | chưa đăng nhập GitHub: chạy `gh auth login` trong terminal (GitHub.com, HTTPS, đăng nhập bằng trình duyệt) |
+| `gh api` báo `404` hay `Not Found` | tài khoản không thấy repo này; nhắn IT qua `it_contact` xin quyền |
+| `"push":false` | tài khoản chỉ được xem repo này; nhắn IT qua `it_contact` xin quyền ghi |
+| `P` rỗng | repo không có origin trên GitHub; nhắn IT |
 | `git status` báo đang dở merge hay rebase | nói "cập nhật với nhánh chính" hoặc "lưu việc" để làm tiếp |
 | hook chặn | đọc lại lý do hook nêu; làm đúng việc nó bảo, không tìm đường khác |
 

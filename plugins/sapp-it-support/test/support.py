@@ -16,6 +16,8 @@ if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
 HEAD = "668d54b01503d5ec9f78399b642f92507f676880"  # the head sha in the captured PR fixtures
+REPO = "hoasen-demo/sales-agents"  # the fictional GitHub repo of the fixtures
+ORIGIN_URL = "https://github.com/%s.git" % REPO
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys
 table = json.load(open(os.environ["FAKE_GH_TABLE"]))
@@ -80,6 +82,9 @@ class RepoCase(unittest.TestCase):
         git(self.repo, "commit", "-q", "-m", "init")
         git(self.repo, "push", "-q", "-u", "origin", "main")
         git(self.repo, "remote", "set-head", "origin", "main")
+        # origin reads as the GitHub repo the gh fixtures name; git still reaches the local bare origin
+        git(self.repo, "config", "remote.origin.url", ORIGIN_URL)
+        git(self.repo, "config", "url.%s.insteadOf" % self.origin, ORIGIN_URL)
         self.bin = os.path.join(self.tmp, "bin")
         os.makedirs(self.bin)
         with open(os.path.join(self.bin, "gh"), "w") as f:
