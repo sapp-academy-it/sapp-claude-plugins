@@ -1,5 +1,6 @@
 ---
 issue: 22
+spec: kb/specs/2026-12-15-sc-itsupport-unblock.md
 description: "sapp-it-support: lưu việc / gửi lên chạy được trong kho phòng ban và trong phiên claude.ai/code trên cloud"
 type: bug
 focus: P1
