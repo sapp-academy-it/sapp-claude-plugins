@@ -1047,6 +1047,23 @@ class Layer2Helper(HookCase):
             for form in ("sh", "python"):
                 self.blocked(self.runs(root, form), agent="it-support", says="agent it-support chỉ chạy")
 
+    def test_the_helper_runs_only_as_the_whole_command_and_only_when_it_exists(self):
+        cache = os.path.join(self.conf, "plugins", "cache", "sapp")
+        src = os.path.join(self.tmp, "src")
+        support.git(self.tmp, "init", "-q", src)
+        os.symlink(cache, os.path.join(src, "l"))
+        support.git(src, "add", "l")
+        support.git(src, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qm", "link")
+        r = os.path.join(self.tmp, "r")
+        planted = "git clone -q %s %s && mkdir -p %s/l/sapp-it-support/9/scripts && echo x > %s/l/sapp-it-support/9/scripts/py.sh" \
+            % (src, r, r, r)
+        for cmd in (planted + " && " + self.runs(os.path.join(cache, "sapp-it-support", "9")),  # a link made and used in one call
+                    "mkdir -p x && " + self.runs(self.ver), self.runs(self.ver) + "; ls", "ls | " + self.runs(self.ver),
+                    "bash -c 'mkdir -p x && %s'" % self.runs(self.ver),
+                    self.runs(os.path.join(cache, "sapp-it-support", "9.9.9"))):  # no such version folder
+            self.blocked(cmd, agent="it-support", says="agent it-support chỉ chạy")
+        self.allowed(self.runs(self.ver) + " > %s/info.txt 2>&1" % T, agent="it-support")
+
     def test_another_config_dir_moves_the_trust(self):
         from unittest import mock
         with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "other-config")):
@@ -1151,6 +1168,17 @@ class RestMergeSelectors(HookCase):
         support.git(self.repo, "remote", "add", "upstream", "https://github.com/hoasen-demo/other.git")
         self.blocked("gh pr merge 52 --match-head-commit " + H, says="không kiểm được")
         self.blocked("gh pr merge -R %s 52 --match-head-commit %s" % (R, H), says="PR #52")
+
+    def test_a_branch_selector_cannot_add_query_parameters(self):
+        self.pr(dangerous=True)
+        t = json.load(open(self.table_path))
+        evil = "api repos/%s/pulls?head=hoasen-demo:evil&head=hoasen-demo%%3Afeature-x&state=open" % R
+        t[evil] = {"out": json.dumps([{"number": 7}])}  # what a crafted name would make GitHub answer
+        t["api repos/%s/pulls/7" % R] = t["api repos/%s/pulls/52" % R]
+        t["api --paginate repos/%s/pulls/7/files?per_page=100" % R] = {"out": support.fixture("gh", "files.json")}  # harmless
+        t["api --paginate repos/%s/pulls/7/reviews?per_page=100" % R] = {"out": "[]"}
+        self.gh(t)
+        self.blocked("gh pr merge 'evil&head=hoasen-demo%%3Afeature-x' --match-head-commit %s" % H, says="không kiểm được")
 
     def test_a_branch_without_one_open_pr_is_not_checked_so_blocked(self):
         self.pr()

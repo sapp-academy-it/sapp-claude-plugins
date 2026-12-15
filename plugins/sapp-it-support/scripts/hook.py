@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -260,7 +261,8 @@ def pr_facts(selector, full, cwd=None):
     `full` (owner/name), from the REST API only (renames carry their old path)."""
     n = selector.lstrip("#")
     if not re.match(r"^\d+$", n):
-        prs = gh_json(["api", "repos/%s/pulls?head=%s:%s&state=open" % (full, full.split("/")[0], selector)], cwd=cwd)[0]
+        head = urllib.parse.quote("%s:%s" % (full.split("/")[0], selector), safe=":/")  # a & or = in the name stays in it
+        prs = gh_json(["api", "repos/%s/pulls?head=%s&state=open" % (full, head)], cwd=cwd)[0]
         if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
             raise itlib.Fail("no single open PR for branch %s" % selector)
         n = str(prs[0].get("number"))
@@ -345,7 +347,7 @@ def installed(full, f):
             return False
         if len(rel) != 3 or rel[0] in (".", "..") or rel[1:] != ["scripts", f]:
             return False
-    return True
+    return os.path.isfile(full)
 
 
 def plugin_cache(p, cwd):
@@ -373,6 +375,7 @@ def nul_list(out):
 class Guard:
     def __init__(self, home=None, agent=False):
         self.home, self.agent, self.lang, self.roots, self.seen_strict = home, agent, "vi", {}, False
+        self.alone = True  # the call is one simple command at every nesting level
         self.chdir, self.last = None, None
 
     def say(self, key, *args):
@@ -537,7 +540,9 @@ class Guard:
             raise Unclear("lồng quá sâu")
         if depth and not self.agent and not mentions(cmd):
             return
-        for words, redirects in split(cmd):
+        segs = split(cmd)
+        self.alone = self.alone and len(segs) == 1
+        for words, redirects in segs:
             cwd = self.segment(words, redirects, cwd, depth)
 
     def segment(self, words, redirects, cwd, depth):
@@ -753,8 +758,8 @@ class Guard:
             if not (cwd or os.path.isabs(p)):
                 return False
             full = p if os.path.isabs(p) else os.path.join(cwd, p)
-            if STRICT_UNKNOWN_DIR:
-                return installed(full, f)
+            if STRICT_UNKNOWN_DIR:  # alone: no earlier command of the call can swap the files after this check
+                return self.alone and installed(full, f)
             return os.path.realpath(full) == os.path.realpath(os.path.join(HERE, f))
         if name in ("sh", "bash") and len(texts) >= 3 and at(texts[1], "py.sh") and texts[2] == "helper.py":
             return argv[1]
