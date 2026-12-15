@@ -289,6 +289,8 @@ class Measure:
         self.truncated = False
 
     def read(self, path, main, budget, deadline):
+        if self.truncated:  # a cap hit in one file holds for the files after it
+            return
         try:
             for raw in lines(path, budget, deadline):
                 try:

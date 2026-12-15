@@ -271,6 +271,15 @@ class Measure(unittest.TestCase):
         self.assertLess(time.time() - start, 2)
         self.assertEqual((got["truncated"], got["turns"]), (1, 1))
 
+    def test_the_entry_cap_holds_across_subagent_files(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        main = [tool_use("Bash", {}, "t%d" % i, "m%d" % i) for i in range(11)]
+        subs = [[prompt("x" * 1000)] for _ in range(12)]
+        with mock.patch.object(session, "MAX_ENTRIES", 10):
+            got = session.measure(write(tmp, main, subagents=subs), SID)
+        self.assertEqual((got["truncated"], got["subagents"], got["ctx.user_prompt.chars"]), (1, 12, 0))
+
     def test_a_measure_past_its_time_stops_and_says_truncated(self):
         with mock.patch.object(session, "MEASURE_SECONDS", -1):
             got = session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID)

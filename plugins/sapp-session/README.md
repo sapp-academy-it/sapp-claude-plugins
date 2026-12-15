@@ -23,7 +23,7 @@ Telemetry của Claude Code cho biết mỗi yêu cầu tốn bao nhiêu token, 
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` | tổng token theo `usage` của từng yêu cầu, cả subagent |
 | `max_context_tokens` | ngữ cảnh lớn nhất của một yêu cầu (input + đọc cache + ghi cache), phiên chính |
 | `first_context_tokens` | ngữ cảnh của yêu cầu đầu tiên: gần bằng system prompt, công cụ, bộ nhớ trước khi làm gì |
-| `model.<mã mô hình>.requests`, `model.<mã mô hình>.output_tokens` | theo mô hình; chỉ mã dạng `claude-` + họ mô hình (`opus`, `sonnet`, `haiku`, `fable`) + số phiên bản 1–2 chữ số và ngày 8 chữ số tuỳ chọn (ví dụ `claude-opus-5-5`, `claude-3-5-sonnet-20241022`) được giữ, tối đa 8 mã mỗi bản ghi; mã khác (bí danh của gateway, mã Bedrock hay Vertex) gộp vào `other` |
+| `model.<mã mô hình>.requests`, `model.<mã mô hình>.output_tokens` | theo mô hình; chỉ mã dạng `claude-` + họ mô hình (`opus`, `sonnet`, `haiku`, `fable`) + số phiên bản 1–2 chữ số và ngày 8 chữ số tuỳ chọn (ví dụ `claude-opus-5-5`, `claude-3-5-sonnet-20241022`) được giữ, tối đa 8 mã mỗi bản ghi (cộng `other`); mã khác (bí danh của gateway, mã Bedrock hay Vertex) gộp vào `other` |
 | `ctx.<loại>.chars`, `ctx.<loại>.tokens` | ước tính cái đã vào ngữ cảnh, theo loại (dưới đây) |
 | `ratio_source`, `chars_per_token` | cách đổi ký tự ra token: `session_fit` khi tỉ lệ khớp được từ chính phiên (độ tăng ngữ cảnh giữa hai yêu cầu, trừ phần Claude viết, so với số ký tự đi vào; cần ít nhất 10.000 token và tỉ lệ trong 1,5–6), không thì `fixed_4` (4 ký tự một token) |
 | `mcp_servers`, `mcp_tools` | số máy chủ và công cụ MCP được liệt kê (danh sách công cụ hoãn nạp) hoặc đã dùng trong phiên; vắng khi phiên không nêu tên MCP nào |
