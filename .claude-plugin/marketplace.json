@@ -18,7 +18,7 @@
     {
       "name": "sapp-session",
       "source": "./plugins/sapp-session",
-      "description": "Nhắc đặt tên phiên Claude Code (một lần mỗi phiên) và gửi tên phiên cùng mã phiên vào telemetry của tổ chức, để xem danh sách phiên có tên và số token mỗi phiên"
+      "description": "Nhắc đặt tên phiên Claude Code (một lần mỗi phiên); gửi tên phiên và số liệu ngữ cảnh mỗi phiên (chỉ con số) cùng mã phiên vào telemetry của tổ chức, để xem danh sách phiên, số token và vì sao một phiên tốn token"
     }
   ],
   "metadata": {

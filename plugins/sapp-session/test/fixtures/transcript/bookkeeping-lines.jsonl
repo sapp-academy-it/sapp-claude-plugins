@@ -1,0 +1,16 @@
+{"type": "api-request", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "api-request-blob", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "queue-operation", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "bridge-session", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "last-prompt", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "session-owner", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "permission-mode", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "mode", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "pr-link", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "atis-latch", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "ai-title", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "api-request-route", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "history-suppression", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "file-history-snapshot", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "frame-link", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
+{"type": "file-history-delta", "sessionId": "5e5510a0-0c7a-4e11-8c0d-0000000000f1", "value": "lorem ipsum dolor"}
