@@ -6,9 +6,13 @@ dir=$(dirname "$0")
 mode=$1
 input=$(cat)
 if [ "$mode" = send ]; then
-  # runs on every prompt: start no Python unless the session has a custom title and the organisation set an endpoint
+  # runs on every prompt: start no Python unless the session has a custom title (the endpoint is checked below)
   case "$input" in *'"session_title"'*) ;; *) exit 0 ;; esac
-  [ -n "$CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT" ] || exit 0
+  if [ -z "$CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT" ]; then
+    # no endpoint: Python records no_endpoint once per session; once the state file says so, the next prompts start no Python
+    sid=$(printf '%s' "$input" | sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p')
+    [ -n "$sid" ] && grep -qs '"reason": "no_endpoint"' "$CLAUDE_PLUGIN_DATA/sessions/$sid.json" && exit 0
+  fi
 fi
 for py in python3 python "py -3"; do
   # $py is unquoted on purpose: "py -3" is a program and its argument

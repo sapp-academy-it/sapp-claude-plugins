@@ -173,7 +173,7 @@ class Case(unittest.TestCase):
         if path is not None:
             e["PATH"] = path
         raw = data if isinstance(data, bytes) else (data if isinstance(data, str) else json.dumps(data)).encode("utf-8")
-        return subprocess.run(["sh", PY_SH, mode], input=raw, capture_output=True, env=e, timeout=30)
+        return subprocess.run([shutil.which("sh"), PY_SH, mode], input=raw, capture_output=True, env=e, timeout=30)
 
     def sent(self):
         return [json.loads(r["body"]) for r in self.ep.requests]
@@ -276,7 +276,8 @@ class Send(Case):
             p = self.run_sh("send", fixture("prompt-titled"), env=env)
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""), url)
         self.assertEqual((self.ep.connects, self.ep.requests), ([], []))
-        self.assertEqual(os.listdir(self.tmp), [])  # an endpoint refused before any state is written
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "sessions")), [SID + ".json"])  # only the reason is written
+        self.assertIn(self.state()["reason"], ("no_endpoint", "endpoint_refused"))
 
     def test_axiom_api_and_edge_endpoints_are_accepted(self):
         # the hosts of axiom.co/docs/reference/edge-deployments
@@ -395,6 +396,164 @@ class Send(Case):
         self.assertEqual(len(self.ep.requests), 1)
 
 
+class Reason(Case):
+    """Why a send did not go out: a short code in the session's state file, with header names and never a value."""
+    MARK = "SECRETMARK-9c1d"
+
+    def bad_endpoint(self, **kw):
+        ep = Endpoint(**kw)
+        self.addCleanup(ep.close)
+        self.route(ep)
+        return ep
+
+    def reason(self, name="prompt-titled", env=None):
+        self.hook("send", fixture(name), env=env)
+        return self.state()["reason"]
+
+    def test_http_status_codes(self):
+        for status in (400, 401, 403, 500):
+            self.bad_endpoint(status=status)
+            self.assertEqual(self.reason(), "http_%d" % status)
+            self.assertEqual(self.state()["failed"], TITLE_SHA256)
+            os.remove(os.path.join(self.tmp, "sessions", SID + ".json"))
+
+    def test_a_redirect_is_its_status(self):
+        self.bad_endpoint(status=302, location="https://elsewhere.axiom.co/v1/logs")
+        self.assertEqual(self.reason(), "http_302")
+
+    def test_network(self):
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        self.route("http://127.0.0.1:%d" % port)
+        self.assertEqual(self.reason(), "network")
+
+    def test_tls(self):
+        other = os.path.join(self.tmp, "other.pem")  # a certificate that is not the endpoint's: the chain does not verify
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", os.path.join(self.tmp, "k.pem"),
+                        "-out", other, "-days", "2", "-subj", "/CN=other.example"], check=True, capture_output=True)
+        os.environ["SSL_CERT_FILE"] = other
+        self.assertEqual(self.reason(), "tls")
+
+    def test_timeout(self):
+        self.bad_endpoint(delay=5)
+        self.assertEqual(self.reason(), "timeout")
+
+    def test_trickle_hits_the_deadline(self):
+        self.bad_endpoint(trickle=True)
+        self.assertEqual(self.reason(), "timeout")
+
+    def test_bad_headers(self):
+        self.bad_endpoint(status=401)  # unparseable headers draw a 401: the cause is told, not the answer
+        env = dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_HEADERS="Bearer " + self.MARK)
+        self.assertEqual(self.reason(env=env), "bad_headers")
+        self.assertEqual((self.state()["headers_present"], self.state()["header_names"]), (False, []))
+
+    def test_missing_headers_are_a_401_not_bad_headers(self):
+        self.bad_endpoint(status=401)
+        env = dict(self.env)
+        del env["CLAUDE_PLUGIN_OPTION_LOGS_HEADERS"]
+        self.assertEqual(self.reason(env=env), "http_401")
+        self.assertEqual((self.state()["headers_present"], self.state()["header_names"]), (False, []))
+
+    def test_no_endpoint(self):
+        for url in ("", "   "):
+            self.assertEqual(self.reason(env=dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT=url)), "no_endpoint")
+            os.remove(os.path.join(self.tmp, "sessions", SID + ".json"))
+        self.assertEqual(self.ep.requests, [])
+
+    def test_endpoint_refused(self):
+        for url in ("http://api.axiom.co/v1/logs", "https://evil.example/v1/logs", "not a url"):
+            self.assertEqual(self.reason(env=dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT=url)), "endpoint_refused")
+        self.assertEqual((self.ep.connects, self.ep.requests), ([], []))
+
+    def test_no_title(self):
+        for title in ("", "\x1b\u200b\n", ["x"]):
+            self.hook("send", dict(fixture("prompt-titled"), session_title=title))
+            self.assertEqual(self.state()["reason"], "no_title")
+            os.remove(os.path.join(self.tmp, "sessions", SID + ".json"))
+        self.assertEqual(self.ep.requests, [])
+
+    def test_success_is_sent_and_names_the_headers(self):
+        self.assertEqual(self.reason(), "sent")
+        state = self.state()
+        self.assertEqual((state["sent"], state["headers_present"], state["header_names"]),
+                         (TITLE_SHA256, True, ["authorization", "x-axiom-dataset"]))
+        self.assertNotIn("failed", state)
+
+    def test_a_later_success_replaces_the_failure_reason(self):
+        self.bad_endpoint(status=401)
+        self.assertEqual(self.reason(), "http_401")
+        self.route(self.ep)
+        t = time.time()
+        self.hook("send", fixture("prompt-titled"), now=lambda: t + 601)
+        self.assertEqual(self.state()["reason"], "sent")
+
+    def test_a_skip_is_written_once_per_session(self):
+        env = dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT="")
+        self.hook("send", fixture("prompt-titled"), env=env)
+        path = os.path.join(self.tmp, "sessions", SID + ".json")
+        os.utime(path, (1, 1))
+        self.hook("send", fixture("prompt-titled"), env=env)
+        self.assertEqual(os.stat(path).st_mtime, 1)  # not rewritten
+        self.hook("send", fixture("prompt-titled"), env=dict(env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT="http://x.example"))
+        self.assertEqual(self.state()["reason"], "endpoint_refused")
+
+    def test_a_skip_keeps_what_was_sent_and_the_retry_state(self):
+        self.hook("send", fixture("prompt-titled"))
+        self.hook("send", fixture("prompt-titled"), env=dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT=""))
+        self.assertEqual((self.state()["sent"], self.state()["reason"]), (TITLE_SHA256, "no_endpoint"))
+
+    def test_py_sh_starts_no_python_once_no_endpoint_is_recorded(self):
+        bin_dir = os.path.join(self.tmp, "bin")
+        os.makedirs(bin_dir)
+        for tool in ("cat", "dirname", "sed", "grep", "touch"):
+            os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
+        probe = os.path.join(self.tmp, "probe")
+        with open(os.path.join(bin_dir, "python3"), "w") as f:  # a Python that only notes it was started
+            f.write('#!/bin/sh\ntouch "%s"\nexit 1\n' % probe)
+        os.chmod(os.path.join(bin_dir, "python3"), 0o755)
+        env = dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT="")
+
+        def started():
+            self.run_sh("send", fixture("prompt-titled"), env=env, path=bin_dir)
+            seen = os.path.exists(probe)
+            if seen:
+                os.remove(probe)
+            return seen
+        self.assertTrue(started())  # nothing recorded yet: Python is asked
+        self.hook("send", fixture("prompt-titled"), env=env)
+        self.assertFalse(started())  # recorded: the shell stops before Python
+        self.hook("send", fixture("prompt-titled"), env=dict(env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT="http://x.example"))
+        self.assertTrue(started())  # the state says something else now
+
+    def test_no_value_ever_lands_in_a_file_the_plugin_writes(self):
+        secret_headers = "Authorization=Bearer%%20%s,X-Axiom-Dataset=%s,X-Api-Key=%s" % ((self.MARK,) * 3)
+        secret_url = "https://user:%s@evil.example/v1/logs?token=%s" % (self.MARK, self.MARK)
+        bad = Endpoint(status=401)
+        self.addCleanup(bad.close)
+        runs = [(self.ep, {}), (bad, {}), (bad, {"CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT": ""}),
+                (bad, {"CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT": secret_url}),
+                (bad, {"CLAUDE_PLUGIN_OPTION_LOGS_HEADERS": "Bearer " + self.MARK})]
+        for i, (ep, extra) in enumerate(runs):
+            self.route(ep)
+            env = dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_HEADERS=secret_headers)
+            env.update(extra)
+            self.hook("send", dict(fixture("prompt-titled"), session_title="Tên %d" % i), env=env)
+            self.run_sh("send", dict(fixture("prompt-titled"), session_title="Tên sh %d" % i), env=env)
+        written = []
+        for root, _, names in os.walk(self.tmp):
+            written += [os.path.join(root, n) for n in names]
+        self.assertTrue(written)
+        for path in written:
+            with open(path, "rb") as f:
+                text = f.read()
+            for needle in (self.MARK, "evil.example", "org-token"):
+                self.assertNotIn(needle.encode().lower(), text.lower(), (path, needle))
+        self.assertEqual(self.state()["header_names"], [])  # the last run's headers were not parseable
+
+
 class Lock(unittest.TestCase):
     CLAIM = "import sys, time; sys.path.insert(0, %r); import session; print(session.claim(sys.argv[1], time.time()))" % SCRIPTS
 
@@ -436,13 +595,19 @@ class BadInput(Case):
         cases = ["", "not json", "[]", "null", '"x"', json.dumps(dict(fixture("start-untitled"), session_id=5)),
                  json.dumps(dict(fixture("start-untitled"), session_id="../../evil")),
                  json.dumps(dict(fixture("start-untitled"), session_id="a" * 129)),
-                 json.dumps(dict(fixture("prompt-titled"), session_title=["x"])), b"\xff\xfe{"]
+                 b"\xff\xfe{"]
         for raw in cases:
             for mode in ("remind", "send"):
                 p = self.run_sh(mode, raw)
                 self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""), (mode, raw))
         self.assertEqual(self.ep.requests, [])
         self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_a_title_that_is_not_a_string_records_no_title_and_sends_nothing(self):
+        p = self.run_sh("send", dict(fixture("prompt-titled"), session_title=["x"]))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        self.assertEqual(self.ep.requests, [])
+        self.assertEqual(self.state()["reason"], "no_title")
 
     def test_no_data_folder_does_nothing(self):
         env = dict(self.env)

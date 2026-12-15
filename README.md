@@ -118,7 +118,7 @@ Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, t�
   "pluginConfigs": {
     "sapp-session@sapp": {
       "options": {
-        "logs_endpoint": "https://api.axiom.co/v1/logs",
+        "logs_endpoint": "https://<host>/v1/logs",
         "logs_headers": "<giá trị OTEL_EXPORTER_OTLP_HEADERS đang dùng, có X-Axiom-Dataset=claude-logs>"
       }
     }
@@ -126,11 +126,30 @@ Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, t�
 }
 ```
 
-- `logs_endpoint`: URL đầy đủ tới đường logs `/v1/logs` của Axiom. Plugin gửi OTLP/HTTP JSON, không gửi gRPC.
+- `logs_endpoint`: URL đầy đủ tới đường logs `/v1/logs` của Axiom, dạng `https://<host>/v1/logs` với `<host>` là `api.axiom.co` hoặc host edge của vùng, ví dụ `us-east-1.aws.edge.axiom.co`. Plugin gửi OTLP/HTTP JSON, không gửi gRPC.
 - `logs_headers`: cùng dạng `OTEL_EXPORTER_OTLP_HEADERS`: `khoá=giá trị`, cách nhau bằng dấu phẩy, giá trị mã hoá phần trăm (khoảng trắng là `%20`).
 - Tuỳ chọn: thay bằng một khoá Axiom riêng chỉ có quyền ingest vào `claude-logs`.
 - Chỉ hỗ trợ triển khai qua managed settings như trên. Một bản người dùng tự cài tin `env` của workspace đã trust như mọi hook khác.
 - Chưa đặt `logs_endpoint` thì plugin chỉ nhắc đặt tên, không gửi gì và không báo lỗi.
+- Sau khi tổ chức đổi cài đặt, phiên đầu tiên có thể mở trước khi plugin được cài lại hoặc nhận cấu hình mới; phiên mở sau đó mới gửi.
+
+**Đọc lý do khi không gửi được.** Plugin im lặng khi không gửi được, nên nó ghi lý do vào tệp trạng thái của từng phiên: `sapp-session-sapp/sessions/<mã phiên>.json` trong thư mục dữ liệu plugin của Claude Code (thường là `~/.claude/plugins/data/`; hook thấy thư mục này qua `CLAUDE_PLUGIN_DATA`). Mã phiên là `session_id` của phiên. Tệp có `reason` (mã lý do), `headers_present` (`true` khi `logs_headers` có ít nhất một header đọc được) và `header_names` (chỉ tên header, viết thường, ví dụ `authorization`, `x-axiom-dataset`). Tệp không bao giờ chứa giá trị header, token hay đường dẫn của endpoint.
+
+| `reason` | Nghĩa là | Cần sửa gì |
+| :--- | :--- | :--- |
+| `sent` | Đã gửi xong tên hiện tại | Không cần sửa |
+| `no_endpoint` | `logs_endpoint` trống | Quản trị đặt `pluginConfigs.<id>.options.logs_endpoint` |
+| `endpoint_refused` | Endpoint không phải `https://` tới `api.axiom.co` hay host edge của Axiom (cổng mặc định, không có tên người dùng) | Sửa endpoint về dạng `https://<host>/v1/logs` với host trong danh sách |
+| `no_title` | Phiên có khoá tên nhưng tên rỗng sau khi bỏ ký tự điều khiển | Đặt lại tên phiên bằng `/rename <tên>` |
+| `http_401`, `http_403` | Axiom từ chối khoá | Nếu `headers_present` là `false`: quản trị kiểm `logs_headers` dưới `pluginConfigs.<id>.options` (còn thiếu hoặc không tới được hook, vì tuỳ chọn này là `sensitive`); nếu `true`: kiểm `header_names` có `authorization` và khoá còn quyền ingest |
+| `http_400` | Axiom nhận nhưng từ chối nội dung | Kiểm header `x-axiom-dataset` có trong `header_names` và dataset tồn tại |
+| `http_<mã khác>` | Endpoint trả mã đó, kể cả chuyển hướng 3xx (plugin không theo chuyển hướng) | Kiểm endpoint đúng là đường logs của Axiom; mã 5xx là phía Axiom, thử lại sau |
+| `network` | Không nối được tới host (DNS, cổng, proxy) | Kiểm mạng và `HTTPS_PROXY` của máy |
+| `tls` | Chứng chỉ của host không được tin | Kiểm proxy công ty và chứng chỉ gốc (`SSL_CERT_FILE`) |
+| `timeout` | Không có trả lời trong 3 giây | Thử lại sau; nếu lặp lại, kiểm mạng tới host |
+| `bad_headers` | `logs_headers` có nội dung nhưng không đọc được header nào | Sửa về dạng `khoá=giá trị`, cách nhau bằng dấu phẩy, giá trị mã hoá phần trăm |
+
+Lỗi gửi được thử lại sau ít nhất 10 phút, ở câu hỏi kế tiếp; các mã không gửi (`no_endpoint`, `endpoint_refused`, `no_title`) chỉ ghi một lần mỗi phiên cho tới khi lý do đổi.
 
 **Tắt.** Người dùng: `/plugin`, chọn `sapp-session`, Disable (khi tổ chức không bắt buộc). Tổ chức: bỏ `pluginConfigs` để dừng gửi mà vẫn nhắc, hoặc đặt `"sapp-session@sapp": false` để tắt hẳn.
 
