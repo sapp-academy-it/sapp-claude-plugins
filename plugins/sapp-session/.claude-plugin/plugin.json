@@ -9,12 +9,12 @@
     "logs_endpoint": {
       "type": "string",
       "title": "Endpoint nhận log (OTLP/HTTP)",
-      "description": "Quản trị tổ chức đặt sẵn qua managed settings. URL đầy đủ tới /v1/logs, bắt đầu bằng https://. Để trống thì plugin chỉ nhắc đặt tên, không gửi gì."
+      "description": "Quản trị tổ chức đặt sẵn qua managed settings. URL đầy đủ tới /v1/logs của Axiom (https://api.axiom.co/v1/logs); host không thuộc axiom.co thì không gửi. Để trống thì plugin chỉ nhắc đặt tên, không gửi gì."
     },
     "logs_headers": {
       "type": "string",
       "title": "Header gửi kèm",
-      "description": "Quản trị tổ chức đặt sẵn qua managed settings. Dạng khoa=gia-tri, cách nhau bằng dấu phẩy, giá trị mã hoá phần trăm (như OTEL_EXPORTER_OTLP_HEADERS).",
+      "description": "Quản trị tổ chức đặt sẵn qua managed settings, cùng giá trị OTEL_EXPORTER_OTLP_HEADERS đang dùng: khoa=gia-tri, cách nhau bằng dấu phẩy, giá trị mã hoá phần trăm.",
       "sensitive": true
     }
   }

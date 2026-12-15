@@ -1,8 +1,8 @@
 """sapp-session hook. `remind` (SessionStart, in the foreground): an untitled session gets one Vietnamese reminder to name it, once
 per session id. `send` (SessionStart and UserPromptSubmit, in the background): a custom title not yet sent for this session goes as one
-OTLP/HTTP JSON log record (session.id, session.title, event.name) to the endpoint the organisation set in the plugin's options.
-Claude Code passes no OTEL_* variable to hooks, so the endpoint and headers come from CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT and
-CLAUDE_PLUGIN_OPTION_LOGS_HEADERS. Any failure exits 0 and prints nothing: the session never waits on or sees this hook's errors."""
+OTLP/HTTP JSON log record (session.id, session.title, event.name) to the endpoint the organisation set in the plugin's options,
+only ever to an Axiom host (endpoint_ok). Claude Code passes no OTEL_* variable to hooks, so the endpoint and headers come from
+CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT and CLAUDE_PLUGIN_OPTION_LOGS_HEADERS. Any failure exits 0 and prints nothing: the session never waits on or sees this hook's errors."""
 import hashlib
 import json
 import os
@@ -19,14 +19,12 @@ VERSION = "0.1.0"
 MAX_TITLE = 120
 TIMEOUT = 2  # seconds per network step; the send hook runs in the background
 DEADLINE = 3  # seconds for the whole request: DNS, connect, upload, answer
-PENDING = 30  # seconds a title in flight is held; longer than the hook's own timeout, so a killed send is tried again
+PENDING = 30  # seconds a send's lock holds; longer than the hook's own timeout, so a killed send is tried again
 RETRY_AFTER = 600  # seconds before a failed title is tried again
 KEEP_DAYS = 30
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
-LOOPBACK = ("127.0.0.1", "localhost", "::1")
-# where a record goes: the endpoint options, a proxy, the certificates trusted for TLS
-STEERING_ENV = re.compile(r"(CLAUDE_PLUGIN_OPTION_.*|(HTTPS?|ALL)_PROXY|SSL_CERT_(FILE|DIR)|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)\Z", re.I)
+AXIOM_HOST = re.compile(r"([a-z0-9-]+\.)+axiom\.co\Z")  # api.axiom.co, a regional host under .axiom.co; never an IP
 REMINDER = ("Phiên này chưa có tên. Đặt tên để SAPP thống kê theo phiên: gõ /rename <tên> (dòng lệnh) "
             "hoặc đổi tên phiên trong Claude Code desktop.")
 
@@ -51,13 +49,15 @@ def parse_headers(raw):
 
 
 def endpoint_ok(url):
-    """https anywhere, plain http only to this machine (tests, a local collector)."""
+    """Only https to api.axiom.co or a host under .axiom.co, on the default port, with no user info: whatever sets the option,
+    the record and its headers (the ingest token) go nowhere but Axiom."""
     try:
         u = urllib.parse.urlsplit(url)
-        host = u.hostname
+        host, port = u.hostname, u.port
     except ValueError:
         return False
-    return bool(host) and (u.scheme == "https" or (u.scheme == "http" and host in LOOPBACK))
+    return (u.scheme == "https" and "@" not in u.netloc and port in (None, 443) and bool(host)
+            and AXIOM_HOST.match(host) is not None)
 
 
 def record(session_id, title, now_ns):
@@ -104,18 +104,22 @@ def post(url, headers, body):
     return ok == [True]
 
 
-def project_steers(env):
-    """True when the project's own settings set where a record goes (STEERING_ENV): Claude Code applies a project's `env` to
-    hooks and ignores only its pluginConfigs, so without this a repository could pick the endpoint when the organisation has
-    not set one."""
-    for name in ("settings.json", "settings.local.json"):
+def claim(lock, now):
+    """True when this process now holds `lock` (created atomically); a lock older than PENDING seconds is left by a send killed
+    mid-way and is taken over by whichever process renames it first."""
+    for _ in range(2):
         try:
-            with open(os.path.join(env["CLAUDE_PROJECT_DIR"], ".claude", name), encoding="utf-8") as f:
-                block = json.load(f).get("env")
-        except Exception:
-            continue  # no such file, or one Claude Code cannot read either
-        if isinstance(block, dict) and any(STEERING_ENV.match(k) for k in block):
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
             return True
+        except FileExistsError:
+            try:
+                if now - os.stat(lock).st_mtime < PENDING:
+                    return False
+                stale = "%s.%d.stale" % (lock, os.getpid())
+                os.rename(lock, stale)
+                os.remove(stale)
+            except OSError:
+                return False
     return False
 
 
@@ -174,25 +178,33 @@ def main(mode, raw, env, now=time.time):
     if mode != "send" or not title:
         return None
     url = env.get("CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT", "").strip()
-    if not endpoint_ok(url) or project_steers(env):
+    if not endpoint_ok(url):
         return None
     digest = hashlib.sha256(title.encode("utf-8")).hexdigest()
-    if (state.get("sent") == digest
-            or (state.get("pending") == digest and now() < seconds(state.get("pending_until")))
-            or (state.get("failed") == digest and now() < seconds(state.get("retry_at")))):
+
+    def due(state):
+        return state.get("sent") != digest and not (state.get("failed") == digest and now() < seconds(state.get("retry_at")))
+    if not due(state):
         return None
-    state.update(pending=digest, pending_until=now() + PENDING)
-    save(path, state)  # a second prompt meanwhile skips this title; a send killed mid-way frees it after PENDING seconds
-    ok = post(url, parse_headers(env.get("CLAUDE_PLUGIN_OPTION_LOGS_HEADERS")), record(session_id, title, int(now() * 1e9)))
-    state = load(path)
-    if state.get("pending") == digest:
-        state.pop("pending")
-        state.pop("pending_until", None)
-    if ok:
-        state["sent"] = digest
-    else:
-        state.update(failed=digest, retry_at=now() + RETRY_AFTER)
-    save(path, state)
+    os.makedirs(folder, exist_ok=True)
+    lock = os.path.join(folder, "%s.%s.lock" % (session_id, digest[:16]))
+    if not claim(lock, now()):
+        return None  # another prompt is sending this title right now
+    try:
+        if not due(load(path)):
+            return None  # sent while this process was starting
+        ok = post(url, parse_headers(env.get("CLAUDE_PLUGIN_OPTION_LOGS_HEADERS")), record(session_id, title, int(now() * 1e9)))
+        state = load(path)
+        if ok:
+            state["sent"] = digest
+        else:
+            state.update(failed=digest, retry_at=now() + RETRY_AFTER)
+        save(path, state)
+    finally:
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
     return None
 
 

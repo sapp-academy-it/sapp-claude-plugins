@@ -18,7 +18,7 @@ Intent: kb/intent/2026-12-15-sc-session-name.md
 
 - Plugin công khai: không chứa secret, endpoint hay tên dataset của tổ chức.
 - Chỉ gửi `session.id`, tên phiên và tên sự kiện; không prompt, đường dẫn, `cwd`, `transcript_path`, tên tệp, email.
-- Chỉ gửi tới nơi tổ chức đặt qua một kênh mà repository không ghi đè được; không theo chuyển hướng HTTP.
+- Chỉ gửi tới Axiom: `https://`, host `api.axiom.co` hay kết thúc bằng `.axiom.co`, cổng mặc định, không userinfo, không IP; không theo chuyển hướng HTTP. Endpoint và header lấy từ tuỳ chọn tổ chức đặt.
 - Linux, macOS, Windows (Git Bash, như Claude Code trên Windows chạy hook): Python ≥ 3.9 chỉ thư viện chuẩn, tìm qua `python3`, `python`, `py -3` như `plugins/sapp-it-support/scripts/py.sh` (spec sapp-it-support dòng 29; CI đã chạy 3.9 và 3.13). Thiếu Python: im lặng, thoát 0. Plugin cài riêng nên giữ bản chép của bộ dò, không trỏ sang plugin kia.
 - Mọi lỗi (không cấu hình, mạng, hết giờ, input hỏng): thoát 0, không in gì ra stdout/stderr ngoài câu nhắc.
 
@@ -29,7 +29,7 @@ Intent: kb/intent/2026-12-15-sc-session-name.md
 3. Khi UserPromptSubmit đến, hay phiên đã có tên, thì không có câu nhắc nào. → AC2
 4. Khi hook thấy `session_title` mà chưa gửi tên đó cho mã phiên đó và đã có cấu hình gửi, thì nó POST đúng một bản ghi OTLP/HTTP JSON (hình ở dưới); đổi tên thì gửi lại, giữ tên thì không. → AC3
 5. Khi lần gửi lỗi (mạng, mã khác 2xx, hết 2 giây), thì thử lại ở prompt sau, không sớm hơn 10 phút sau lần lỗi. → AC3, AC4
-6. Khi không có cấu hình gửi, endpoint không phải `https://` (trừ `http://` tới 127.0.0.1/localhost cho test), stdin không phải JSON, `session_id` sai dạng (không khớp `[A-Za-z0-9_-]{1,128}`), không có `CLAUDE_PLUGIN_DATA`, hay không có Python, thì hook không gửi gì và thoát 0. → AC4
+6. Khi không có cấu hình gửi, endpoint không phải https tới một host Axiom (ràng buộc ở trên), stdin không phải JSON, `session_id` sai dạng (không khớp `[A-Za-z0-9_-]{1,128}`), không có `CLAUDE_PLUGIN_DATA`, hay không có Python, thì hook không gửi gì và thoát 0. → AC4
 7. Khi gửi chạy, thì nó chạy ở hook nền (`async: true`), nên prompt không chờ mạng; hook nhắc (đồng bộ) không chạm mạng. → AC4
 8. Khi đọc README, thì có mục tiếng Việt: plugin làm gì, gửi chính xác ba thuộc tính nào tới đâu, cách đặt tên (`claude -n`, `/rename`, Ctrl+R trong danh sách phiên, app desktop), cách tắt (tắt plugin; tổ chức bỏ cấu hình gửi). → AC5
 9. Khi chủ mở ghi chú kb, thì có câu APL liệt kê phiên, tên mới nhất, tổng bốn loại token trong một khoảng thời gian, ghi rõ "chưa chạy thử". → AC6
@@ -37,7 +37,9 @@ Intent: kb/intent/2026-12-15-sc-session-name.md
 **Bản ghi OTLP** (đối chiếu spec OTLP/HTTP JSON khi viết code, ghi kết quả vào PR):
 `resourceLogs[0].resource.attributes = [service.name="sapp-session"]`, `scopeLogs[0].scope = {name: "sapp-session", version}`, một `logRecord`: `timeUnixNano` (chuỗi), `severityNumber` 9, `severityText` "INFO", `body.stringValue` "sapp.session_title", `attributes` = `event.name`="sapp.session_title", `session.id`, `session.title`. Tên: bỏ ký tự nhóm Unicode Cc, Cf, Cs; cắt khoảng trắng hai đầu; tối đa 120 ký tự.
 
-**Trạng thái** "đã nhắc / đã gửi tên nào": một tệp mỗi phiên `${CLAUDE_PLUGIN_DATA}/sessions/<session_id>.json` (cờ đã nhắc, sha256 của tên đã gửi, tên lỗi và mốc thử lại), ghi qua tệp tạm rồi đổi tên; tệp cũ hơn 30 ngày bị xoá khi nhắc. Trước khi POST, tên được đánh dấu "đang gửi" kèm hạn 30 giây (dài hơn timeout 10 giây của hook): prompt khác trong lúc đó bỏ qua tên này; lần gửi bị giết giữa chừng thì hết hạn và được thử lại. Thành công mới ghi "đã gửi". Cả request (DNS, kết nối, gửi, nhận) dừng sau 3 giây. Thư mục dữ liệu không ghi được thì không nhắc (im lặng hơn nhắc mãi). Khi `env` của `.claude/settings.json` hay `settings.local.json` trong `CLAUDE_PROJECT_DIR` đặt biến `CLAUDE_PLUGIN_OPTION_*`, proxy hay chứng chỉ TLS, không gửi: Claude Code chuyển `env` của project vào hook (đo: biến kế thừa thắng khi tổ chức chưa đặt `pluginConfigs`). (Khi code: đổi từ một `state.json` chung sang một tệp mỗi phiên; vòng review 1 thêm hạn "đang gửi", hạn tổng 3 giây và chặn `env` của project. Dạng exec với `${user_config.*}` không chọn vì trên Windows `sh` có thể không có trên PATH.)
+**Trạng thái** "đã nhắc / đã gửi tên nào": một tệp mỗi phiên `${CLAUDE_PLUGIN_DATA}/sessions/<session_id>.json` (cờ đã nhắc, sha256 của tên đã gửi, tên lỗi và mốc thử lại), ghi qua tệp tạm rồi đổi tên; tệp cũ hơn 30 ngày bị xoá khi nhắc. Gửi một tên: tạo nguyên tử (`O_EXCL`) tệp khoá `<session_id>.<16 ký tự đầu sha256>.lock`; có khoá rồi thì bỏ qua (prompt khác đang gửi); khoá cũ hơn 30 giây (dài hơn timeout 10 giây của hook) là của lần gửi bị giết, tiến trình đổi tên được nó trước thì lấy. Lấy khoá xong đọc lại trạng thái, đã gửi thì thôi. Thành công mới ghi "đã gửi"; bỏ khoá sau cùng. Cả request (DNS, kết nối, gửi, nhận) dừng sau 3 giây. Thư mục dữ liệu không ghi được thì không nhắc (im lặng hơn nhắc mãi). (Khi code: đổi từ một `state.json` chung sang một tệp mỗi phiên. Vòng review 1 thêm hạn tổng 3 giây và việc quét `env` của project; vòng 2 thấy việc quét sót đường (gốc repo, worktree, `/cd`), cùng lớp lỗi lần hai, nên coordinator chọn thiết kế lại: bỏ việc quét, ghim host Axiom, khoá `O_EXCL`. Dạng exec với `${user_config.*}` không chọn vì trên Windows `sh` có thể không có trên PATH.)
+
+**Nơi gửi và `env` của dự án.** Claude Code chuyển `env` của settings dự án vào hook, và biến `CLAUDE_PLUGIN_OPTION_*` kế thừa thắng khi tổ chức chưa đặt `pluginConfigs` (đo trên 2.1.332). Chuỗi trong binary 2.1.332 cho thấy hook của plugin do tổ chức quản lý chạy không có `env` đó; tài liệu không nói, chưa đo (máy thật kiểm). Dù sao, ghim host làm cho header chỉ đi tới Axiom; đổi header thì chỉ tên phiên của chính người đó đi tới dataset khác. Chỉ hỗ trợ triển khai qua managed settings; bản tự cài tin `env` của workspace đã trust (kể cả `PATH`, nên Python có thể là chương trình của dự án).
 
 **Điểm tài liệu đã kiểm** (đọc trang docs ngày 15/12, và đo bằng Claude Code 2.1.290 và 2.1.332 trên máy sandbox):
 - Đặt tên bằng `claude -n`, `/rename`, Ctrl+R: đúng (sessions.md). App desktop: docs không mô tả thao tác; chưa kiểm.
@@ -63,5 +65,7 @@ Intent: kb/intent/2026-12-15-sc-session-name.md
 ## Cần làm rõ
 
 Đã trả lời (coordinator, 15/12): (1) chọn (a) `userConfig` + `pluginConfigs` ở managed settings; README ghi việc quản trị làm một lần, khuyên token Axiom chỉ ingest vào một dataset riêng cho tên phiên, tên dataset là tham số (gợi ý `claude-session-titles`, header `X-Axiom-Dataset`); Admin Console có chuyển `pluginConfigs` hay không là giới hạn chưa đo. (2) OTLP/HTTP JSON tới `/v1/logs`, không gRPC; endpoint của SAPP chưa đo, máy thật kiểm. (3) được sửa `.github/workflows/ci.yml` chỉ để chạy test và validate plugin mới. (4) ghi chú APL ở `kb/notes/`.
+
+Đổi sau đó (chủ repo, 15/12, qua người lái phiên): dùng lại khoá telemetry hiện có của tổ chức, "vì nó vốn đã nằm trong cấu hình chung trên mọi máy": README hướng dẫn đặt `pluginConfigs` cùng endpoint và cùng header của cấu hình OTel đang dùng, dataset `claude-logs`; khoá riêng chỉ còn là tuỳ chọn. Ghi chú APL ghép trong cùng `claude-logs` theo `event.name` của plugin. Ghim host `*.axiom.co` giữ nguyên.
 
 Còn lại cho máy thật: câu nhắc hiện ở Claude Code desktop và Cowork; hộp thoại `userConfig` khi tổ chức chưa đặt tuỳ chọn.
