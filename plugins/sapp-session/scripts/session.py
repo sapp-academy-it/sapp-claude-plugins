@@ -24,7 +24,8 @@ RETRY_AFTER = 600  # seconds before a failed title is tried again
 KEEP_DAYS = 30
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
-AXIOM_HOST = re.compile(r"([a-z0-9-]+\.)+axiom\.co\Z")  # api.axiom.co, a regional host under .axiom.co; never an IP
+# Axiom's API host and its regional edge hosts, as axiom.co/docs/reference/edge-deployments lists them
+AXIOM_HOSTS = ("api.axiom.co", "us-east-1.aws.edge.axiom.co", "eu-central-1.aws.edge.axiom.co")
 REMINDER = ("Phiên này chưa có tên. Đặt tên để SAPP thống kê theo phiên: gõ /rename <tên> (dòng lệnh) "
             "hoặc đổi tên phiên trong Claude Code desktop.")
 
@@ -49,15 +50,15 @@ def parse_headers(raw):
 
 
 def endpoint_ok(url):
-    """Only https to api.axiom.co or a host under .axiom.co, on the default port, with no user info: whatever sets the option,
-    the record and its headers (the ingest token) go nowhere but Axiom."""
+    """Only https to one of AXIOM_HOSTS, on the default port, with no user info: whatever sets the option, the record and its
+    headers (the ingest token) are addressed to Axiom's API. A proxy and trusted certificates set in the environment are still
+    honoured (a company proxy must keep working), so they can see what is sent."""
     try:
         u = urllib.parse.urlsplit(url)
         host, port = u.hostname, u.port
     except ValueError:
         return False
-    return (u.scheme == "https" and "@" not in u.netloc and port in (None, 443) and bool(host)
-            and AXIOM_HOST.match(host) is not None)
+    return u.scheme == "https" and "@" not in u.netloc and port in (None, 443) and host in AXIOM_HOSTS
 
 
 def record(session_id, title, now_ns):
@@ -117,6 +118,9 @@ def claim(lock, now):
                     return False
                 stale = "%s.%d.stale" % (lock, os.getpid())
                 os.rename(lock, stale)
+                if now - os.stat(stale).st_mtime < PENDING:
+                    os.replace(stale, lock)  # another process took the stale lock between our stat and rename: give it back
+                    return False
                 os.remove(stale)
             except OSError:
                 return False
@@ -187,9 +191,9 @@ def main(mode, raw, env, now=time.time):
     if not due(state):
         return None
     os.makedirs(folder, exist_ok=True)
-    lock = os.path.join(folder, "%s.%s.lock" % (session_id, digest[:16]))
+    lock = os.path.join(folder, session_id + ".lock")  # per session: one writer of the session's state at a time
     if not claim(lock, now()):
-        return None  # another prompt is sending this title right now
+        return None  # another prompt of this session is sending; a newer title goes at the next prompt
     try:
         if not due(load(path)):
             return None  # sent while this process was starting

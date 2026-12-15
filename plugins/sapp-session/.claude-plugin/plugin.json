@@ -9,7 +9,7 @@
     "logs_endpoint": {
       "type": "string",
       "title": "Endpoint nhận log (OTLP/HTTP)",
-      "description": "Quản trị tổ chức đặt sẵn qua managed settings. URL đầy đủ tới /v1/logs của Axiom (https://api.axiom.co/v1/logs); host không thuộc axiom.co thì không gửi. Để trống thì plugin chỉ nhắc đặt tên, không gửi gì."
+      "description": "Quản trị tổ chức đặt sẵn qua managed settings. URL đầy đủ tới /v1/logs của Axiom (https://api.axiom.co/v1/logs, hay host edge vùng us-east-1 / eu-central-1); host khác thì không gửi. Để trống thì plugin chỉ nhắc đặt tên, không gửi gì."
     },
     "logs_headers": {
       "type": "string",

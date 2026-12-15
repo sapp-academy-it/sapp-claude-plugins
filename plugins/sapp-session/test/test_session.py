@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(TESTS), "scripts")
@@ -265,7 +266,8 @@ class Send(Case):
                     "https://api.axiom.co\\@evil.example/v1/logs", "https://evilaxiom.co/v1/logs", "https://axiom.co/v1/logs",
                     "https://api.axiom.co.evil.example/v1/logs", "https://api.axiom.co./v1/logs", "https://127.0.0.1/v1/logs",
                     "https://[::1]/v1/logs", "https://api%2eaxiom.co/v1/logs", "file:///etc/passwd", "https://", "not a url",
-                    "https://api.axiom.co:99999/v1/logs", "http://[::1"):
+                    "https://api.axiom.co:99999/v1/logs", "http://[::1", "https://status.axiom.co/v1/logs",
+                    "https://www.axiom.co/v1/logs", "https://x.api.axiom.co/v1/logs", "https://eu-central-1.aws.edge.axiom.co.evil/"):
             env = dict(self.env)
             if url is None:
                 del env["CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT"]
@@ -276,10 +278,30 @@ class Send(Case):
         self.assertEqual((self.ep.connects, self.ep.requests), ([], []))
         self.assertEqual(os.listdir(self.tmp), [])  # an endpoint refused before any state is written
 
-    def test_axiom_endpoints_are_accepted(self):
+    def test_axiom_api_and_edge_endpoints_are_accepted(self):
+        # the hosts of axiom.co/docs/reference/edge-deployments
         for url in (ENDPOINT, "https://API.Axiom.co/v1/logs", "https://api.axiom.co:443/v1/logs",
-                    "https://eu-central-1.aws.edge.axiom.co/v1/logs"):
+                    "https://us-east-1.aws.edge.axiom.co/v1/logs", "https://eu-central-1.aws.edge.axiom.co/v1/logs"):
             self.assertTrue(session.endpoint_ok(url), url)
+
+    def test_a_rename_while_the_old_title_is_in_flight_sends_each_title_once(self):
+        slow = Endpoint(delay=1.5)  # under the 2 s read timeout: the old title's send succeeds, last
+        self.addCleanup(slow.close)
+        self.route(slow)
+        p = self.start_send()  # the old title, TITLE
+        while not slow.requests:
+            time.sleep(0.05)
+        self.route(self.ep)  # the new title's send answers at once, before the old one does
+        renamed = dict(fixture("prompt-titled"), session_title="Kế hoạch tuyển sinh")
+        self.hook("send", renamed)  # the session's lock is held: this prompt skips, the next one sends
+        p.wait(timeout=30)
+        self.hook("send", renamed)
+        self.hook("send", renamed)
+
+        def titles(endpoint):
+            return [json.loads(r["body"])["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"][2]["value"]
+                    ["stringValue"] for r in endpoint.requests]
+        self.assertEqual((titles(slow), titles(self.ep)), ([TITLE], ["Kế hoạch tuyển sinh"]))
 
     def test_failing_endpoint_exits_0_silently_and_retries_after_ten_minutes(self):
         bad = Endpoint(status=500)
@@ -371,6 +393,32 @@ class Send(Case):
             json.dump({"failed": TITLE_SHA256, "retry_at": "later", "sent": 5}, f)
         self.hook("send", fixture("prompt-titled"))
         self.assertEqual(len(self.ep.requests), 1)
+
+
+class Lock(unittest.TestCase):
+    CLAIM = "import sys, time; sys.path.insert(0, %r); import session; print(session.claim(sys.argv[1], time.time()))" % SCRIPTS
+
+    def test_a_stale_lock_another_process_took_over_meanwhile_stays_theirs(self):
+        """Process A finds the lock stale; before A renames it, process B takes it over and holds a fresh lock. A must not
+        take B's fresh lock: only one of them sends."""
+        tmp = tempfile.mkdtemp(prefix="sapp-session-lock-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lock = os.path.join(tmp, "s.lock")
+        open(lock, "w").close()
+        os.utime(lock, (time.time() - 60,) * 2)
+        real_stat, other = os.stat, []
+
+        def stat(path, *a, **kw):
+            st = real_stat(path, *a, **kw)
+            if not other:  # A has just seen the stale lock: B runs now, in its own process
+                b = subprocess.run([sys.executable, "-I", "-c", self.CLAIM, lock], capture_output=True, text=True, timeout=30)
+                other.append(b.stdout.strip())
+            return st
+        with mock.patch.object(session.os, "stat", stat):
+            mine = session.claim(lock, time.time())
+        self.assertEqual((other, mine), (["True"], False))
+        self.assertEqual(os.listdir(tmp), ["s.lock"])
+        self.assertLess(time.time() - os.stat(lock).st_mtime, 30)  # B's fresh lock is still in place
 
 
 class Headers(unittest.TestCase):

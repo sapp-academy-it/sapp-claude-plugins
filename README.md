@@ -108,7 +108,7 @@ Tên tự sinh của Claude Code không được tính; chỉ tên bạn đặt.
 
 Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, tên tệp, thư mục hay email. Kho telemetry ghép tên với người dùng và số token qua `session.id`. Giữ nguyên tên thì không gửi lại. Gửi chạy nền nên câu hỏi không phải chờ mạng; mỗi lần gửi dừng sau tối đa 3 giây; lỗi mạng hay endpoint lỗi thì im lặng, thử lại sau ít nhất 10 phút ở câu hỏi kế tiếp. Plugin không chứa secret nào: endpoint và header do tổ chức đặt.
 
-**Chỉ gửi tới Axiom.** Plugin chỉ gửi tới `https://` với host `api.axiom.co` hoặc một host kết thúc bằng `.axiom.co`, cổng mặc định, không có tên người dùng trong URL, không địa chỉ IP, không theo chuyển hướng. Endpoint nào khác thì không gửi gì, im lặng. Vì vậy header (có khoá ingest) chỉ bao giờ đi tới Axiom.
+**Chỉ gửi tới Axiom.** Plugin chỉ gửi tới `https://` với một trong các host API của Axiom theo tài liệu Axiom (axiom.co/docs/reference/edge-deployments): `api.axiom.co`, `us-east-1.aws.edge.axiom.co`, `eu-central-1.aws.edge.axiom.co`; cổng mặc định, không có tên người dùng trong URL, không theo chuyển hướng. Endpoint nào khác thì không gửi gì, im lặng. Plugin vẫn đi qua proxy và tin chứng chỉ mà môi trường đặt (`HTTPS_PROXY`, `SSL_CERT_FILE`…), để máy sau proxy công ty vẫn gửi được: ghim host không chặn được một proxy do môi trường đặt, proxy đó thấy được header (có khoá ingest).
 
 **Quản trị làm một lần.** Claude Code không chuyển các biến `OTEL_*` cho hook, nên plugin không đọc được cấu hình OpenTelemetry. Quản trị đặt hai tuỳ chọn của plugin trong managed settings (cùng chỗ với đoạn ở mục "Cài cho cả tổ chức"), chép **cùng endpoint và cùng header** của cấu hình OTel đang dùng; bản ghi tên phiên vào cùng dataset `claude-logs` với bản ghi token:
 
@@ -142,7 +142,7 @@ Giới hạn:
 - Thư mục dữ liệu của plugin không ghi được thì plugin không nhắc (thà im lặng còn hơn nhắc mãi).
 - Mỗi lần chạy `claude -p` không có tên là một phiên mới, nên cũng có một câu nhắc (nằm trong output của lần chạy đó).
 - Một lần gửi dừng giữa chừng (phiên đóng khi đang gửi) được thử lại sau 30 giây; nếu bản ghi thật ra đã tới nơi, kho có thể có hai bản ghi cùng tên cho phiên đó. Endpoint lưu bản ghi nhưng trả lời sau 3 giây cũng bị tính là lỗi: tên được gửi lại mỗi 10 phút, kho có thể có nhiều bản ghi cùng tên (câu truy vấn lấy tên mới nhất nên kết quả không đổi).
-- Hook của plugin do tổ chức quản lý chạy không có `env` của settings dự án: điều này đọc từ chuỗi trong Claude Code 2.1.332, tài liệu không nói và chưa đo trên máy thật. Nếu không đúng, `env` của một dự án vẫn đổi được endpoint (chỉ tới host Axiom khác) hay header (khi đó tên phiên của chính người dùng đó đi tới một dataset khác).
+- Hook của plugin do tổ chức quản lý chạy không có `env` của settings dự án: điều này đọc từ chuỗi trong Claude Code 2.1.332, tài liệu không nói và chưa đo trên máy thật. Nếu không đúng, `env` của một dự án vẫn đổi được endpoint (chỉ tới host API Axiom khác), header (khi đó tên phiên của chính người dùng đó đi tới một dataset khác), hay proxy và chứng chỉ (khi đó proxy của dự án thấy được header).
 - Bản tự cài: `env` của dự án có thể đổi `PATH`, nên Python mà plugin chạy có thể là chương trình của dự án, và chương trình đó nhận header.
 
 ## Cài cho một người
