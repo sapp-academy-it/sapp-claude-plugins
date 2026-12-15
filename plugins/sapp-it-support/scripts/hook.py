@@ -6,7 +6,9 @@
 (b) Only where the repo's git root holds .vibemaestro/it-support.json (the marker IT's repo setup writes), and for every call of
     the it-support agent: no merge of a PR touching IT-review paths without an IT approval on its head; a push only as an explicit
     refspec to a branch that is not the main branch (git config is never trusted to allow one); no force-push; no GitHub writes by
-    `gh api`/curl; `git config` writes only for a few keys; no write into a `.git` folder (shell or Edit/Write); no indirect
+    curl, nor by `gh api` beyond the REST spelling of the gh pr actions allowed here (REST_WRITES, on the origin repo only);
+    `git config` writes only for a few keys; no write into a `.git` folder or Claude Code's plugin folder (shell or Edit/Write),
+    except the agent's scratch folder in .git for its helper and gh; no indirect
     command that mentions git/gh in a form this file cannot read exactly. The it-support agent may run only git, gh, the plugin's helper and a few read-only commands, and never merges a
     PR that touches IT-review paths.
 
@@ -22,6 +24,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -112,6 +115,12 @@ MERGE_BOOL = {"-s", "--squash", "-m", "--merge", "-r", "--rebase", "-d", "--dele
 API_VALUE = {"-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "--hostname", "-p", "--preview"}
 API_BOOL = {"--paginate", "--slurp", "-i", "--include", "--silent", "--verbose"}
 API_FIELD = {"-f", "-F", "--field", "--raw-field"}
+# (method, path after repos/<owner>/<name>/, fields): the REST spelling of gh pr create, gh pr comment, gh pr edit --add-label and
+# gh pr merge, which a cloud session needs (it has no GraphQL); every other gh api write stays blocked
+REST_WRITES = (("POST", r"pulls", {"title", "head", "base", "body"}),
+               ("POST", r"issues/\d+/comments", {"body"}),
+               ("POST", r"issues/\d+/labels", {"labels[]"}),
+               ("PUT", r"pulls/\d+/merge", {"merge_method", "sha"}))
 
 MSG = {
     "vi": {
@@ -145,6 +154,7 @@ MSG = {
         "no_default": "dấu IT của repo này thiếu default_branch nên chưa đẩy được; nhắn IT",
         "config": "chỉ được đổi các cài đặt Git sau: %s (lệnh: %s); cần đổi cài đặt khác thì nhắn IT",
         "git_dir": "không sửa trực tiếp thư mục .git (%s): đó là cấu hình riêng của Git; cần đổi gì thì nhắn IT",
+        "cache": "không sửa thư mục cài plugin của Claude Code (%s): Claude Code tự cài và cập nhật plugin; cần đổi gì thì nhắn IT",
         "error": "rào của IT không kiểm được lệnh này (%s) nên chặn cho an toàn. Thử lại sau; nếu lặp lại, nhờ agent it-support "
                  "kiểm tra lỗi hoặc nhắn IT",
         "agent": "agent it-support chỉ chạy git, gh, script trợ giúp của plugin và vài lệnh chỉ đọc, viết thẳng (không biến, "
@@ -182,6 +192,8 @@ MSG = {
         "no_default": "this repo's IT marker has no default_branch, so pushing is off; message IT",
         "config": "only these Git settings may change: %s (command: %s); message IT for any other",
         "git_dir": "the .git folder is not to be edited directly (%s): it is Git's own setup; message IT if something must change",
+        "cache": "Claude Code's plugin folder is not to be edited (%s): Claude Code installs and updates plugins itself; message IT "
+                 "if something must change",
         "error": "the IT guard could not check this command (%s), so it blocks to stay safe. Try again later; if it repeats, ask "
                  "the it-support agent to troubleshoot or message IT",
         "agent": "the it-support agent runs only git, gh, the plugin's helper and a few read-only commands, written plainly (no "
@@ -244,14 +256,16 @@ def gh_list(endpoint, cwd=None):
     return items
 
 
-def pr_facts(selector, repo, cwd=None):
-    """{number, repo, head, author, files, changed, reviews} of a PR, from the REST API (renames carry their old path)."""
-    args = ["pr", "view"] + ([selector] if selector else []) + (["-R", repo] if repo else []) + ["--json", "number,url"]
-    v = gh_json(args, cwd=cwd)[0]
-    m = re.match(r"^https://[^/]+/([^/]+/[^/]+)/pull/(\d+)$", v.get("url", "") if isinstance(v, dict) else "")
-    if not m or str(v.get("number")) != m.group(2):
-        raise itlib.Fail("gh pr view printed no PR url")
-    full, n = m.group(1), m.group(2)
+def pr_facts(selector, full, cwd=None):
+    """{number, repo, head, author, files, changed, reviews} of PR `selector` (a number, or the branch of its one open PR) of repo
+    `full` (owner/name), from the REST API only (renames carry their old path)."""
+    n = selector.lstrip("#")
+    if not re.match(r"^\d+$", n):
+        head = urllib.parse.quote("%s:%s" % (full.split("/")[0], selector), safe=":/")  # a & or = in the name stays in it
+        prs = gh_json(["api", "repos/%s/pulls?head=%s&state=open" % (full, head)], cwd=cwd)[0]
+        if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
+            raise itlib.Fail("no single open PR for branch %s" % selector)
+        n = str(prs[0].get("number"))
     pull = gh_json(["api", "repos/%s/pulls/%s" % (full, n)], cwd=cwd)[0]
     files = gh_list("repos/%s/pulls/%s/files?per_page=100" % (full, n), cwd=cwd)
     reviews = gh_list("repos/%s/pulls/%s/reviews?per_page=100" % (full, n), cwd=cwd)
@@ -312,6 +326,48 @@ def scratch(hits):
     return bool(hits) and all(one(h) for h in hits)
 
 
+def scratch_file(p, cwd):
+    """p lies in the agent's scratch folder both as written and with links resolved (a file a REST write may send)."""
+    hits = git_dirs(p, cwd)
+    return len(hits) == 2 and scratch(hits) and not git_config_file(p, cwd)
+
+
+def claude_dir():
+    return os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join("~", ".claude"))
+
+
+def installed(full, f):
+    """full is the file f of a version of plugin sapp-it-support that Claude Code installed from marketplace sapp, both as written
+    and with links resolved: <config dir>/plugins/cache/sapp/sapp-it-support/<version>/scripts/f."""
+    base = os.path.join(claude_dir(), "plugins", "cache", "sapp", "sapp-it-support")
+    for p, b in ((os.path.normpath(full), os.path.normpath(base)), (os.path.realpath(full), os.path.realpath(base))):
+        try:
+            rel = os.path.relpath(p, b).replace("\\", "/").split("/")
+        except ValueError:  # another drive
+            return False
+        if len(rel) != 3 or rel[0] in (".", "..") or rel[1:] != ["scripts", f]:
+            return False
+    return os.path.isfile(full)
+
+
+def plugin_cache(p, cwd):
+    """p is, or leads to, where Claude Code installs marketplace sapp's plugins (the helper layer 2 trusts lives there): by name
+    (…/plugins/cache, …/plugins/cache/sapp/…) or, links resolved, the Claude config folder, its plugins and cache folders or
+    anything in cache/sapp. shortcut: a write into a folder above the config folder (cp -r x ~) is not seen; a program can
+    write there anyway (the known limit)."""
+    full = os.path.expanduser(p)
+    full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
+    for cand in (os.path.normpath(full), os.path.realpath(full)):
+        parts = [unicodedata.normalize("NFC", x).rstrip(" .").casefold() for x in cand.replace("\\", "/").split("/")]
+        if any(parts[k:k + 2] == ["plugins", "cache"] and parts[k + 2:k + 3] in ([], ["sapp"]) for k in range(len(parts))):
+            return True
+    conf = os.path.normcase(os.path.realpath(claude_dir()))
+    real = os.path.normcase(os.path.realpath(full))
+    zone = os.path.join(conf, "plugins", "cache")
+    return real in (conf, os.path.dirname(zone), zone) or real == os.path.join(zone, "sapp") or \
+        real.startswith(os.path.join(zone, "sapp") + os.sep)
+
+
 def nul_list(out):
     return [p for p in out.split("\0") if p]
 
@@ -319,6 +375,7 @@ def nul_list(out):
 class Guard:
     def __init__(self, home=None, agent=False):
         self.home, self.agent, self.lang, self.roots, self.seen_strict = home, agent, "vi", {}, False
+        self.alone, self.helper = True, None  # alone: the call is one simple command at every nesting level
         self.chdir, self.last = None, None
 
     def say(self, key, *args):
@@ -367,9 +424,9 @@ class Guard:
             return
         hits = git_dirs(p, cwd)
         if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or \
-                git_config_file(p, cwd) and self.strict(cwd):
+                (git_config_file(p, cwd) or plugin_cache(p, cwd)) and self.strict(cwd):
             self.lang = itlib.config(self.root(cwd) or (hits[0][0] if hits else None))["language"]
-            self.block("git_dir", p)
+            self.block("git_dir" if hits or git_config_file(p, cwd) else "cache", p)
 
     def root(self, cwd):
         """The git root of cwd (cached), or None outside a repo."""
@@ -483,7 +540,9 @@ class Guard:
             raise Unclear("lồng quá sâu")
         if depth and not self.agent and not mentions(cmd):
             return
-        for words, redirects in split(cmd):
+        segs = split(cmd)
+        self.alone = self.alone and len(segs) == 1
+        for words, redirects in segs:
             cwd = self.segment(words, redirects, cwd, depth)
 
     def segment(self, words, redirects, cwd, depth):
@@ -495,8 +554,9 @@ class Guard:
             raise Unclear("chuyển hướng tới " + next(r.text for r in redirects if r.dynamic))
         if strict:
             for r in redirects:
-                if self.writes_git_dir(r.text, cwd, scratch_ok=True):
-                    self.block("git_dir", r.text)
+                key = self.writes_git_dir(r.text, cwd, scratch_ok=True)
+                if key:
+                    self.block(key, r.text)
         for w in words:
             if re.match(r"(?i)^(?:GIT|GH|GITHUB)_[A-Z0-9_]*=", w.text) or re.match(r"(?i)^(?:GIT|GH|GITHUB)_", w.text) and \
                     words[0].text.casefold() in ("export", "set", "declare", "typeset", "readonly", "local", "setx"):
@@ -509,8 +569,9 @@ class Guard:
         while i < len(words) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[i].text) and not words[i].quoted_head:
             i += 1
         for w in words[:i] if strict else []:
-            if self.writes_git_dir(w.text.split("=", 1)[1], cwd, scratch_ok=False):
-                self.block("git_dir", w.text)
+            key = self.writes_git_dir(w.text.split("=", 1)[1], cwd, scratch_ok=False)
+            if key:
+                self.block(key, w.text)
         self.chdir, shell_cwd = None, cwd
         argv = self.unwrap(words[i:])
         if not argv:
@@ -524,7 +585,9 @@ class Guard:
             raise Unclear(head.text)
         name = os.path.basename(head.text.replace("\\", "/")).casefold()
         name = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", name)
-        if self.agent and name not in AGENT_HEADS and not self.launcher(name, argv, cwd) and \
+        # no VAR=… and no wrapper (env, nohup…) before it: BASH_ENV, PYTHONPATH and the like change what the helper runs
+        helper = self.helper = self.launcher(name, argv, cwd) if argv[0] is words[0] else None
+        if self.agent and name not in AGENT_HEADS and not helper and \
                 not (name == "claude" and [w.text for w in argv[1:]] == ["--version"]):
             self.block("agent", " ".join(w.text for w in argv)[:120])
         lister = name == "find" and not any(w.text in ("-delete", "-fprint", "-fprint0", "-fprintf", "-fls") for w in argv)
@@ -532,15 +595,19 @@ class Guard:
             here = git_dirs(cwd, cwd) if cwd and name != "git" else []
             if here and not scratch(here):
                 self.block("git_dir", cwd)
+            if cwd and plugin_cache(cwd, cwd):
+                self.block("cache", cwd)
             prev = ""
             for w in words[:i] + argv[1:]:
                 skip = prev in EXCLUDES or w.text.startswith(("--exclude=", "--exclude-dir=", "--ignore="))
                 prev = w.text
-                if skip or name == "git" and w.text.startswith("-") and "=" not in w.text:
+                if skip or w is helper or name == "git" and w.text.startswith("-") and "=" not in w.text:
                     continue
                 for t in {w.text, w.text.split("=", 1)[-1]}:
-                    if self.writes_git_dir(t, cwd, scratch_ok=name == "mkdir"):
-                        self.block("git_dir", w.text)
+                    # the helper and gh read and write the agent's scratch files (<T>/status, --body-file, -F body=@<T>/…)
+                    key = self.writes_git_dir(t, cwd, scratch_ok=name in ("mkdir", "gh") or bool(helper))
+                    if key:
+                        self.block(key, w.text)
         if name in ("cd", "set-location", "sl", "chdir", "pushd"):
             while len(argv) > 2 and argv[1].text in ("-P", "-L", "-e", "-@", "-n"):
                 argv = argv[:1] + argv[2:]
@@ -615,21 +682,24 @@ class Guard:
         return cwd
 
     def writes_git_dir(self, word, cwd, scratch_ok):
-        """A path word that lands in a .git folder (by name, case, 8.3 name, a link, or a glob); scratch_ok spares the agent's own
-        scratch folder there. Words that are no path (flags, plain text) resolve to no .git folder."""
+        """The message key ("git_dir" or "cache") when a path word lands in a .git folder (by name, case, 8.3 name, a link, or a
+        glob) or in Claude Code's plugin folder; scratch_ok spares the agent's own scratch folder in .git. Words that are no
+        path (flags, plain text) resolve to neither."""
         if not word or word.startswith("-"):
-            return False
+            return None
         cands = [word]
         if any(c in word for c in "*?["):
             try:
                 cands = glob.glob(word if os.path.isabs(word) else os.path.join(cwd or "", word)) or [word]
             except (OSError, ValueError, re.error):
-                return True
+                return "git_dir"
         for c in cands:
             hits = git_dirs(c, cwd)
             if hits and not (scratch_ok and scratch(hits)) or git_config_file(c, cwd):
-                return True
-        return False
+                return "git_dir"
+            if plugin_cache(c, cwd):
+                return "cache"
+        return None
 
     def inner(self, argv):
         """A command another program runs with arguments it fills in (find -exec, xargs): sensitive ones are unclear."""
@@ -678,24 +748,35 @@ class Guard:
         return argv
 
     def launcher(self, name, argv, cwd):
-        """`sh <plugin>/scripts/py.sh helper.py ...` or `python <plugin>/scripts/helper.py ...`: the agent's helper."""
+        """`sh <plugin>/scripts/py.sh helper.py ...` or `python <plugin>/scripts/helper.py ...`: the agent's helper. Returns the
+        word naming the script, or None. Layer 1 trusts the copy next to itself; layer 2 only the copy Claude Code installed from
+        marketplace sapp, never one next to itself in the repo."""
         texts = [w.text for w in argv]
-        if any(w.dynamic for w in argv):
-            return False
+        # alone: no earlier command of the call can set or swap anything; the program is a bare name found on PATH
+        if any(w.dynamic for w in argv) or not self.alone or re.search(r"[/\\]", argv[0].text):
+            return None
 
         def at(p, f):
-            full = p if os.path.isabs(p) else os.path.join(cwd or "", p)
-            return bool(cwd or os.path.isabs(p)) and os.path.realpath(full) == os.path.realpath(os.path.join(HERE, f))
+            # no `..`: realpath folds `<code>/..` away even when <code> is no folder, so code could hide in the path text
+            if not (cwd or os.path.isabs(p)) or ".." in re.split(r"[/\\]", p):
+                return False
+            full = p if os.path.isabs(p) else os.path.join(cwd, p)
+            if STRICT_UNKNOWN_DIR:
+                return installed(full, f)
+            # as written too: py.sh runs the helper.py of the folder it was called from, not of the file a link points to
+            here = os.path.join(HERE, f)
+            return os.path.normpath(full) == os.path.normpath(here) and os.path.realpath(full) == os.path.realpath(here)
         if name in ("sh", "bash") and len(texts) >= 3 and at(texts[1], "py.sh") and texts[2] == "helper.py":
-            return True
-        if name in INTERPRETERS or re.match(r"^python[0-9.]*$", name):
+            return argv[1]
+        if name == "py" or re.match(r"^python[0-9.]*$", name):  # other interpreters read -E, -B… as code
             files = [t for t in texts[1:] if not t.startswith("-")]
-            return bool(files) and at(files[0], "helper.py") and all(t in ("-I", "-B", "-3", "-E", "-s")
-                                                                    for t in texts[1:texts.index(files[0])])
-        return False
+            if files and at(files[0], "helper.py") and all(t in ("-I", "-B", "-3", "-E", "-s")
+                                                           for t in texts[1:texts.index(files[0])]):
+                return argv[texts.index(files[0])]
+        return None
 
     def run_shell(self, name, argv, cwd, depth):
-        if self.launcher(name, argv, cwd):
+        if self.helper:
             return
         texts = [w.text for w in argv[1:]]
         if name in ("pwsh", "powershell", "cmd") and not any(t.casefold() in ("-c", "-command") for t in texts):
@@ -724,7 +805,7 @@ class Guard:
         raise Unclear(name)  # a shell with no command or file reads stdin
 
     def interpreter(self, argv, cwd):
-        if self.launcher(os.path.basename(argv[0].text).casefold(), argv, cwd):
+        if self.helper:
             return
         texts = [w.text for w in argv[1:]]
         code, j, label = None, 0, argv[0].text
@@ -903,7 +984,7 @@ class Guard:
         if top not in GH:
             raise Unclear("gh " + args[0].text)
         if top == "api":
-            return self.api(args[1:])
+            return self.api(args[1:], cwd)
         rest, repo = args[1:], None
         while rest and rest[0].text in ("-R", "--repo") and len(rest) > 1:
             if rest[1].dynamic:
@@ -945,9 +1026,26 @@ class Guard:
             j += 1
         if not cwd and not repo:
             raise Unclear("gh pr merge (thư mục không rõ)")
+        self.merge_check(sel, repo, head, cwd)
+
+    def merge_check(self, sel, repo, head, cwd):
+        """The checks of a merge of PR sel (a number, a PR URL, a branch, or None for the current branch) of repo (None: the
+        session's origin), pinned to head; the same for `gh pr merge` and its REST spelling."""
         if not head or not re.match(r"^[0-9a-f]{40}$", head.casefold()):
             self.block("head_missing")
-        facts = pr_facts(sel, repo, cwd=cwd if self.root(cwd) else self.home)
+        where = cwd if self.root(cwd) else self.home
+        url = re.match(r"^https://[^/]+/([^/]+/[^/]+)/pull/(\d+)/?$", sel or "")
+        if url:
+            repo, sel = url.group(1), url.group(2)
+        if not repo:
+            if run(["git", "-C", where, "remote"])[1].split() != ["origin"]:  # gh would pick among several remotes itself
+                raise itlib.Fail("gh pr merge without -R needs a repo whose only remote is origin")
+            repo = self.origin_repo(where)
+        if not sel:
+            sel = run(["git", "-C", where, "branch", "--show-current"])[1].strip()
+            if not sel:
+                raise itlib.Fail("no current branch")
+        facts = pr_facts(sel, repo, cwd=where)
         if facts["head"].casefold() != head.casefold():
             self.block("head_moved", facts["number"], facts["head"][:7])
         if len(facts["files"]) != facts["changed"]:
@@ -962,8 +1060,8 @@ class Guard:
             self.block("merge", facts["number"], ", ".join(hits[:5]),
                        " (%s)" % ", ".join("@" + r for r in reviewers) if reviewers else "")
 
-    def api(self, args):
-        endpoint, fields, j = None, [], 0
+    def api(self, args, cwd):
+        endpoint, fields, method, writes, j = None, [], None, [], 0
         while j < len(args):
             w = args[j]
             if w.dynamic:
@@ -976,12 +1074,14 @@ class Guard:
                     if j + 1 >= len(args) or args[j + 1].dynamic:
                         raise Unclear("gh api " + t)
                     val, j = args[j + 1].text, j + 1
-                if t in ("-X", "--method") and val.casefold() != "get":
-                    self.block("github_write", "gh api -X " + val)
-                if t == "--input":
-                    self.block("github_write", "gh api --input")
+                if t in ("-X", "--method"):
+                    if method is not None:
+                        raise Unclear("gh api " + t)
+                    method = val.upper()
+                if t in ("--input", "-H", "--header", "--hostname"):
+                    writes.append(t)  # a read may carry these; a write may not
                 if t in API_FIELD:
-                    fields.append(val)
+                    fields.append((t, val))
             elif t in API_BOOL:
                 pass
             elif t.startswith("-"):
@@ -993,13 +1093,48 @@ class Guard:
             j += 1
         if endpoint is None:
             raise Unclear("gh api")
-        if fields:
-            if endpoint.strip("/").casefold() != "graphql":
-                self.block("github_write", "gh api " + endpoint)
-            for f in fields:
-                v = f.split("=", 1)[-1]
-                if v.startswith("@") or "mutation" in unicodedata.normalize("NFKC", f).casefold():
-                    self.block("github_write", "gh api graphql mutation")
+        if method in (None, "GET") and "--input" not in writes:
+            if not fields:
+                return
+            if endpoint.strip("/").casefold() == "graphql":
+                for _, f in fields:
+                    v = f.split("=", 1)[-1]
+                    if v.startswith("@") or "mutation" in unicodedata.normalize("NFKC", f).casefold():
+                        self.block("github_write", "gh api graphql mutation")
+                return
+        self.rest_write(endpoint, method or "POST", fields, writes, cwd)
+
+    def rest_write(self, endpoint, method, fields, writes, cwd):
+        """A REST write passes only as the spelling of a gh pr action this hook allows (REST_WRITES), on the session's origin
+        repo, with the fields that action takes; a file it sends must lie in the agent's scratch folder."""
+        m = re.match(r"^/?repos/([^/]+/[^/]+)/(.+)$", endpoint)
+        rule = m and next((r for r in REST_WRITES if r[0] == method and re.match("^%s$" % r[1], m.group(2))), None)
+        if not rule or writes:
+            self.block("github_write", "gh api -X %s %s" % (method, endpoint))
+        if not cwd:
+            raise Unclear("gh api (thư mục không rõ)")
+        if m.group(1).casefold() != self.origin_repo(cwd).casefold():
+            self.block("github_write", "gh api %s (repo khác origin)" % endpoint)
+        vals = {}
+        for t, f in fields:
+            k, sep, v = f.partition("=")
+            if not sep or k not in rule[2] or k in vals and not k.endswith("[]") or \
+                    t in ("-F", "--field") and v.startswith("@") and not scratch_file(v[1:], cwd):
+                self.block("github_write", "gh api %s %s" % (endpoint, f[:60]))
+            vals[k] = v
+        if rule[1].endswith("/merge"):
+            if vals.get("merge_method", "merge") not in ("merge", "squash", "rebase"):
+                self.block("github_write", "gh api %s merge_method" % endpoint)
+            self.merge_check(m.group(2).split("/")[1], m.group(1), vals.get("sha"), cwd)
+
+    def origin_repo(self, cwd):
+        """owner/name of the remote origin of cwd's repo, the one repo a REST write may target."""
+        root = self.root(cwd)
+        rc, out, _ = run(["git", "-C", root, "config", "--get", "remote.origin.url"]) if root else (1, "", "")
+        repo = itlib.repo_of(out) if rc == 0 else ""
+        if not repo:
+            raise itlib.Fail("no GitHub remote origin")
+        return repo
 
 
 # -------------------------------------------------------------------- tokenizer

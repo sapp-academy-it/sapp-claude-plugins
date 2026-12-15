@@ -4,19 +4,21 @@ a program and never opens the network: every Git and GitHub write is a plain com
 
   sh <plugin>/scripts/py.sh helper.py <command> [options]
 
-  info        --root R [--remote-head origin/main]       language, main branch, IT contact and reviewers of this repo
+  info        --root R [--remote-head origin/main] [--origin URL]
+                                                         language, main branch, GitHub repo, IT contact and reviewers
   save        --root R --branch B --main M --status F [--prs F]
                                                          nothing | conflict | commit-here | new-branch <why>
   branch-name --topic T                                  a new branch name: work/<date>-<time>-<topic>
   prepare-pr  --root R --paths F --summary S --body-out F [--comment-out F]
                                                          normal | dangerous; writes the PR body (and the IT comment)
-  merge-plan  --root R --view F --checks F --paths F --local-head SHA [--comment-out F]
+  merge-plan  --root R --view F --checks F --statuses F --paths F --local-head SHA [--comment-out F]
                                                          merge <sha> | wait-it [call-it] | checks-fail | checks-wait |
                                                          conflict | unknown | send-first | not-open
   push-error  --file F                                   behind | unknown
   report-secret --root R                                 what to do when a secret or customer data was committed
 
-Line 1 is the verdict, the next line `say: ...` a sentence for the person in the repo's language. Exit 0, or 2 on an input it
+GitHub answers come from `gh api` REST (a PR list, a PR, check-runs, the commit status): a claude.ai/code cloud session has no
+GraphQL. Line 1 is the verdict, the next line `say: ...` a sentence for the person in the repo's language. Exit 0, or 2 on an input it
 cannot read. Python 3.9+, standard library only.
 """
 import argparse
@@ -124,6 +126,17 @@ def read_json(path):
     return vals[0]
 
 
+def pages(path, key):
+    """The items under key of every JSON object in the file (`gh api --paginate` prints one object per page)."""
+    try:
+        vals = itlib.json_values(read(path))
+    except ValueError:
+        raise BadInput("%s is not JSON" % os.path.basename(path))
+    if not vals or not all(isinstance(v, dict) and isinstance(v.get(key), list) for v in vals):
+        raise BadInput("%s has no %s" % (os.path.basename(path), key))
+    return [x for v in vals for x in v[key] if isinstance(x, dict)]
+
+
 def paths_of(text):
     """Paths from `git diff --name-only -z` (NUL-separated) or one per line."""
     return [p for p in re.split(r"[\0\n]", text) if p.strip()]
@@ -184,7 +197,7 @@ class Helper:
     def info(self, a):
         main = self.cfg["default_branch"] or (a.remote_head or "").strip().split("/", 1)[-1] or "main"
         return "\n".join(["marked: %s" % ("yes" if self.cfg["marked"] else "no"), "language: %s" % self.lang,
-                          "main: %s" % main, "it_contact: %s" % self.cfg["it_contact"], "it_reviewers: %s" % self.who()])
+                          "main: %s" % main, "repo: %s" % itlib.repo_of(a.origin), "it_contact: %s" % self.cfg["it_contact"], "it_reviewers: %s" % self.who()])
 
     def save(self, a):
         ch = parse_status(read(a.status))
@@ -202,8 +215,8 @@ class Helper:
             prs = read_json(a.prs)
             if not isinstance(prs, list):
                 raise BadInput("the PR list is not a list")
-            prs = sorted(prs, key=lambda p: (p.get("state") != "OPEN", -int(p.get("number", 0))))
-            if prs and prs[0].get("state") != "OPEN":
+            prs = sorted(prs, key=lambda p: (str(p.get("state")).casefold() != "open", -int(p.get("number", 0))))
+            if prs and str(prs[0].get("state")).casefold() != "open":
                 why = "done"
             elif prs and any(isinstance(lb, dict) and lb.get("name") == itlib.LABEL for lb in prs[0].get("labels") or []):
                 why = "wait"
@@ -232,9 +245,9 @@ class Helper:
         v = read_json(a.view)
         if not isinstance(v, dict):
             raise BadInput("the PR view is not an object")
-        if v.get("state") != "OPEN":
+        if v.get("state") != "open":
             return self.out("not-open", "not-open")
-        head = str(v.get("headRefOid") or "")
+        head = str((v.get("head") or {}).get("sha") or "")
         if not re.match(r"^[0-9a-f]{40}$", head) or head != a.local_head.strip():
             return self.out("send-first", "send-first")
         hits = self.hits(paths_of(read(a.paths)))
@@ -244,26 +257,22 @@ class Helper:
                 self.write_comment(a.comment_out, hits)
             return self.out("wait-it" + ("" if labelled else " call-it"), "wait-it", ", ".join(hits[:5]),
                             self.cfg["it_contact"])
-        text = read(a.checks)
-        if "no checks reported" in text:
-            runs = []
-        else:
-            try:
-                runs = itlib.json_values(text)[0]
-            except (ValueError, IndexError):
-                raise BadInput("gh pr checks")
-            if not isinstance(runs, list):
-                raise BadInput("gh pr checks")
-        bad = [str(r.get("name")) for r in runs if isinstance(r, dict) and r.get("bucket") in ("fail", "cancel")]
+        bad, wait = [], []
+        for r in pages(a.checks, "check_runs"):  # a check-run: status queued/in_progress/completed, then its conclusion
+            if r.get("status") != "completed":
+                wait.append(str(r.get("name")))
+            elif r.get("conclusion") not in ("success", "neutral", "skipped"):
+                bad.append(str(r.get("name")))
+        for r in pages(a.statuses, "statuses"):  # a commit status: pending/success/failure/error
+            if r.get("state") != "success":
+                (wait if r.get("state") == "pending" else bad).append(str(r.get("context")))
         if bad:
             return self.out("checks-fail", "checks-fail", ", ".join(bad[:5]), self.cfg["it_contact"])
-        wait = [str(r.get("name")) for r in runs if isinstance(r, dict) and r.get("bucket") == "pending"]
         if wait:
             return self.out("checks-wait", "checks-wait", ", ".join(wait[:5]))
-        state = v.get("mergeable")
-        if state == "CONFLICTING":
+        if v.get("mergeable") is False:
             return self.out("conflict", "conflict-pr")
-        if state != "MERGEABLE":
+        if v.get("mergeable") is not True:  # null while GitHub still works it out
             return self.out("unknown", "unknown")
         return self.out("merge " + head, "merge")
 
@@ -282,6 +291,7 @@ def main(argv):
     s = sub.add_parser("info")
     s.add_argument("--root", required=True)
     s.add_argument("--remote-head")
+    s.add_argument("--origin")
     s = sub.add_parser("save")
     for k in ("--root", "--branch", "--main", "--status"):
         s.add_argument(k, required=True)
@@ -293,7 +303,7 @@ def main(argv):
         s.add_argument(k, required=True)
     s.add_argument("--comment-out")
     s = sub.add_parser("merge-plan")
-    for k in ("--root", "--view", "--checks", "--paths", "--local-head"):
+    for k in ("--root", "--view", "--checks", "--statuses", "--paths", "--local-head"):
         s.add_argument(k, required=True)
     s.add_argument("--comment-out")
     s = sub.add_parser("push-error")

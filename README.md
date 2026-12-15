@@ -58,7 +58,7 @@ Hook của plugin xét lệnh trước khi Claude chạy:
 | | Ở đâu | Chặn gì |
 | :--- | :--- | :--- |
 | Lưu file nguy hiểm | mọi repo | `git add`, `git commit` đưa vào bản lưu một file trông như mật khẩu, khoá hay token (`.env`, khoá riêng, `ghp_…`, `github_pat_…`, `sk-…`, `AKIA…`, `xox?-…`) hay file lớn hơn 50 MB |
-| Merge và đẩy nguy hiểm | chỉ repo IT đã cài (có file `.vibemaestro/it-support.json`), và mọi lệnh của agent `it-support` | merge PR chạm vùng cần IT duyệt khi chưa có người duyệt IT Approve trên bản mới nhất; mọi lệnh đẩy trừ `git push -u origin <nhánh làm việc>` (không lên nhánh chính, không đẩy ép, không đẩy hàng loạt); đổi cài đặt Git ngoài vài khoá; sửa thẳng thư mục `.git`; ghi lên GitHub bằng `gh api`, `curl`, `wget`; lệnh gián tiếp nhắc git hay gh mà hook không đọc rõ được |
+| Merge và đẩy nguy hiểm | chỉ repo IT đã cài (có file `.vibemaestro/it-support.json`), và mọi lệnh của agent `it-support` | merge PR chạm vùng cần IT duyệt khi chưa có người duyệt IT Approve trên bản mới nhất; mọi lệnh đẩy trừ `git push -u origin <nhánh làm việc>` (không lên nhánh chính, không đẩy ép, không đẩy hàng loạt); đổi cài đặt Git ngoài vài khoá; sửa thẳng thư mục `.git` hay thư mục cài plugin của Claude Code; ghi lên GitHub bằng `curl`, `wget`, hay `gh api` ngoài bốn lệnh REST của agent (tạo PR, bình luận, gắn nhãn, merge xét như `gh pr merge`) trên đúng repo `origin`; lệnh gián tiếp nhắc git hay gh mà hook không đọc rõ được |
 
 Hook **không bao giờ** chặn:
 
@@ -77,6 +77,7 @@ Giới hạn:
 - Lệnh không có chữ git, gh, curl hay wget đi qua bộ lọc đầu (`$G push origin main`, `rg --pre ./x.sh foo`), và `http PUT …` của httpie tới GitHub không bị chặn: hook riêng của repo và review trên GitHub là lưới sau.
 - `git merge main` (hay `origin/main`) trên nhánh làm việc được phép: nó chỉ đổi nhánh làm việc trên máy, không đụng nhánh chính.
 - `gh … -R <repo>` gọi từ một thư mục khác không được xét như repo đó.
+- Một symlink tạo ra rồi dùng ngay trong cùng một lệnh (ví dụ trong một repo vừa clone) không được hook lần theo: ghi qua nó vào `.git` hay vào thư mục cài plugin không bị thấy. Vì vậy script trợ giúp chỉ được tin khi lệnh gọi nó đứng một mình, không có biến môi trường (`BASH_ENV=…`, `PYTHONPATH=…`) hay lệnh bọc (`env`, `nohup`) phía trước. Ghi vào thư mục cài plugin chỉ bị chặn ở lệnh hook có xét (mọi lệnh của agent `it-support`, lệnh của phiên chính có nhắc git hay gh).
 - Phần chặn lưu secret xét file trên máy; nội dung đến từ commit hay bản vá khác (`git am`, `cherry-pick`, `merge`) không được quét.
 
 Hợp đồng giữa plugin và bộ cài của IT (file dấu, vùng cần IT duyệt): [`plugins/sapp-it-support/references/contract.md`](plugins/sapp-it-support/references/contract.md).

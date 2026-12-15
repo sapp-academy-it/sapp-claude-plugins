@@ -4,6 +4,7 @@ hook stdin and real gh output (fixtures/README.md)."""
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -75,13 +76,11 @@ class HookCase(support.RepoCase):
         if reviewer:
             for r in reviews:
                 r["user"]["login"] = reviewer
-        view = json.dumps({"number": 52, "url": URL})
         t = {"api repos/%s/pulls/52" % R: {"out": json.dumps(pull)},
              "api --paginate repos/%s/pulls/52/files?per_page=100" % R: {"out": json.dumps(files)},
              "api --paginate repos/%s/pulls/52/reviews?per_page=100" % R: {"out": json.dumps(reviews)}}
-        for s in selectors:
-            sel = [s] if s else []
-            t[" ".join(["pr", "view"] + sel + (["-R", R] if repo_flag else []) + ["--json", "number,url"])] = {"out": view}
+        for branch in ("feature-x", "main"):  # a branch selector, and the current branch when there is none
+            t["api repos/%s/pulls?head=hoasen-demo:%s&state=open" % (R, branch)] = {"out": json.dumps([{"number": 52}])}
         self.gh(t)
 
 
@@ -959,6 +958,260 @@ class FixCheck(HookCase):
         support.git(self.repo, "switch", "-q", "-c", "feat")
         self.allowed("git merge main")
         self.allowed("git merge origin/main")
+
+
+T = ".git/sapp-it-support"
+
+
+class ScratchArguments(HookCase):
+    """Fault A: <T> as an argument of the helper and of gh, in each step of skills/it-support-steps; nothing else in .git."""
+
+    def helper(self, args):
+        return "sh %s helper.py %s" % (PY_SH, args)
+
+    def test_each_skill_step_with_scratch_files_passes(self):
+        os.makedirs(os.path.join(self.repo, ".git", "worktrees", "w1", "sapp-it-support"))
+        r = self.repo
+        for t in (T, ".git/worktrees/w1/sapp-it-support", os.path.join(r, T)):
+            for cmd in (self.helper("save --root %s --branch work/x --main main --status %s/status --prs %s/prs.json" % (r, t, t)),
+                        self.helper("push-error --root %s --file %s/push.txt" % (r, t)),
+                        self.helper("prepare-pr --root %s --paths %s/paths --summary x --body-out %s/body.md "
+                                    "--comment-out %s/comment.md" % (r, t, t, t)),
+                        self.helper("merge-plan --root %s --view %s/view.json --checks %s/checks.json --statuses %s/st.json "
+                                    "--paths %s/paths --local-head %s --comment-out %s/comment.md" % (r, t, t, t, t, H, t)),
+                        self.helper("save --root=%s --branch=work/x --main=main --status=%s/status" % (r, t)),
+                        "python3 -I %s save --root %s --branch b --main main --status %s/status" % (HELPER, r, t),
+                        "gh api repos/%s/issues/52/comments -F \"body=@%s/comment.md\"" % (R, t),
+                        "gh api \"repos/%s/pulls?head=hoasen-demo:work/x&state=all\" > \"%s/prs.json\"" % (R, t)):
+                for agent in ("it-support", None):
+                    self.allowed(cmd, agent=agent)
+
+    def test_every_other_git_path_as_an_argument_stays_blocked(self):
+        os.makedirs(os.path.join(self.repo, T))
+        os.symlink(os.path.join(self.repo, ".git", "config"), os.path.join(self.repo, T, "x"))
+        for bad in (".git/config", ".git/hooks/pre-commit", T + "/../config", T + "/x", ".GIT/config", "GIT~1/config",
+                    ".git/worktrees/w1/config"):
+            for cmd in (self.helper("save --root . --branch b --main main --status " + bad),
+                        self.helper("prepare-pr --root . --paths p --summary x --body-out " + bad),
+                        "gh api repos/%s/issues/52/comments -F body=@x.md > %s" % (R, bad)):
+                self.blocked(cmd, agent="it-support", says=".git")
+        self.blocked(self.helper("prepare-pr --root . --paths p --summary x --body-out ~/.gitconfig"), agent="it-support",
+                     says=".git")
+        for cmd in ("cp x %s/y && git status" % T, "tee %s/y < x && git status" % T, "touch %s/y && git status" % T):
+            self.blocked(cmd, says=".git")  # only the helper, gh and mkdir may name <T>
+
+
+class Layer2Helper(HookCase):
+    """Fault B: layer 2 (STRICT_UNKNOWN_DIR) runs only the helper Claude Code installed from marketplace sapp."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        self.conf = os.path.join(self.tmp, "claude-config")
+        self.ver = self.copy(os.path.join(self.conf, "plugins", "cache", "sapp", "sapp-it-support", "0.1.1"))
+        for p in (mock.patch.object(hook, "STRICT_UNKNOWN_DIR", True), mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=self.conf)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def copy(self, root):
+        os.makedirs(os.path.join(root, "scripts"))
+        for f in ("py.sh", "helper.py", "itlib.py"):
+            shutil.copy(os.path.join(support.SCRIPTS, f), os.path.join(root, "scripts", f))
+        return root
+
+    def runs(self, root, form="sh"):
+        s = os.path.join(root, "scripts")
+        return ("sh %s/py.sh helper.py info --root %s" % (s, self.repo) if form == "sh" else
+                "python3 -I %s/helper.py save --root %s --branch b --main main --status %s/status" % (s, self.repo, T))
+
+    def test_the_installed_copy_runs_in_any_version_folder(self):
+        other = self.copy(os.path.join(self.conf, "plugins", "cache", "sapp", "sapp-it-support", "0.2.0"))
+        for root in (self.ver, other):
+            for form in ("sh", "python"):
+                self.allowed(self.runs(root, form), agent="it-support")
+
+    def test_every_other_copy_is_refused(self):
+        cache = os.path.join(self.conf, "plugins", "cache")
+        outside = self.copy(os.path.join(self.tmp, "elsewhere"))
+        os.symlink(outside, os.path.join(cache, "sapp", "sapp-it-support", "9.9.9"))
+        for root in (self.copy(os.path.join(self.repo, ".claude", "it-support-copy")),  # a repo copy
+                     support.PLUGIN,  # the copy next to the hook itself (layer 2's own folder)
+                     outside,
+                     self.copy(os.path.join(self.tmp, "fake", "plugins", "cache", "sapp", "sapp-it-support", "0.1.1")),
+                     self.copy(os.path.join(cache, "sapp2", "sapp-it-support", "0.1.1")),
+                     self.copy(os.path.join(cache, "SAPP", "sapp-it-support", "0.1.1")),
+                     self.copy(os.path.join(cache, "sapp", "sapp-it-support-x", "0.1.1")),
+                     self.copy(os.path.join(cache, "sapp", "sapp-it-support", "0.1.1", "deeper")),
+                     os.path.join(cache, "sapp", "sapp-it-support", "9.9.9"),  # a version folder linking out
+                     os.path.join(self.ver, "scripts", "..", "..", "..", "..", "..", "..", "elsewhere")):
+            for form in ("sh", "python"):
+                self.blocked(self.runs(root, form), agent="it-support", says="agent it-support chỉ chạy")
+
+    def test_the_helper_runs_only_as_the_whole_command_and_only_when_it_exists(self):
+        cache = os.path.join(self.conf, "plugins", "cache", "sapp")
+        src = os.path.join(self.tmp, "src")
+        support.git(self.tmp, "init", "-q", src)
+        os.symlink(cache, os.path.join(src, "l"))
+        support.git(src, "add", "l")
+        support.git(src, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qm", "link")
+        r = os.path.join(self.tmp, "r")
+        planted = "git clone -q %s %s && mkdir -p %s/l/sapp-it-support/9/scripts && echo x > %s/l/sapp-it-support/9/scripts/py.sh" \
+            % (src, r, r, r)
+        for cmd in (planted + " && " + self.runs(os.path.join(cache, "sapp-it-support", "9")),  # a link made and used in one call
+                    "mkdir -p x && " + self.runs(self.ver), self.runs(self.ver) + "; ls", "ls | " + self.runs(self.ver),
+                    "bash -c 'mkdir -p x && %s'" % self.runs(self.ver),
+                    self.runs(os.path.join(cache, "sapp-it-support", "9.9.9"))):  # no such version folder
+            self.blocked(cmd, agent="it-support", says="agent it-support chỉ chạy")
+        self.allowed(self.runs(self.ver) + " > %s/info.txt 2>&1" % T, agent="it-support")
+
+    def test_nothing_may_set_the_helpers_environment_in_either_layer(self):
+        from unittest import mock
+        for strict, s in ((True, os.path.join(self.ver, "scripts")), (False, support.SCRIPTS)):
+            sh, py = "sh %s/py.sh helper.py info --root %s" % (s, self.repo), "python3 %s/helper.py info --root ." % s
+            with mock.patch.object(hook, "STRICT_UNKNOWN_DIR", strict):
+                for cmd in ("BASH_ENV=evil.sh " + sh.replace("sh ", "bash ", 1), "ENV=evil.sh " + sh, "PYTHONPATH=evil " + py,
+                            "env PYTHONPATH=evil " + py, "env -i " + sh, "nohup " + sh, "command " + sh,
+                            "export BASH_ENV=evil.sh; " + sh.replace("sh ", "bash ", 1), "ls && " + sh):
+                    self.blocked(cmd, agent="it-support", says="agent it-support chỉ chạy")
+                self.allowed(sh, agent="it-support")
+                self.allowed(py, agent="it-support")
+
+    def test_only_python_or_sh_from_path_on_a_plain_helper_path_counts_as_the_helper(self):
+        from unittest import mock
+        link = os.path.join(self.tmp, "linked")
+        os.makedirs(link)
+        os.symlink(os.path.join(support.SCRIPTS, "py.sh"), os.path.join(link, "py.sh"))  # py.sh would run linked/helper.py
+        for strict, s in ((True, os.path.join(self.ver, "scripts")), (False, support.SCRIPTS)):
+            rel = os.path.relpath(s, self.repo)
+            with mock.patch.object(hook, "STRICT_UNKNOWN_DIR", strict):
+                for cmd in ("perl -E '0;system(q(id));#/../%s/helper.py' info" % rel,
+                            "php -B 'system(1);#/../%s/helper.py' -R 1" % rel, "node %s/helper.py info" % s,
+                            "./bash %s/py.sh helper.py info" % s, "/tmp/evil/python3 %s/helper.py info" % s,
+                            "sh %s/../scripts/py.sh helper.py info" % s, "sh %s/py.sh helper.py info" % link):
+                    self.blocked(cmd, agent="it-support", says="agent it-support chỉ chạy")
+                for cmd in ("sh %s/py.sh helper.py info --root ." % s, "python3 -I %s/helper.py info --root ." % s,
+                            "py -3 %s/helper.py info --root ." % s, "bash %s/py.sh helper.py info --root ." % s):
+                    self.allowed(cmd, agent="it-support")
+
+    def test_another_config_dir_moves_the_trust(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "other-config")):
+            self.blocked(self.runs(self.ver), agent="it-support", says="agent it-support chỉ chạy")
+
+    def test_layer_1_still_trusts_only_the_copy_next_to_itself(self):
+        from unittest import mock
+        with mock.patch.object(hook, "STRICT_UNKNOWN_DIR", False):
+            self.blocked(self.runs(self.ver), agent="it-support", says="agent it-support chỉ chạy")
+            self.allowed("sh %s helper.py info --root %s" % (PY_SH, self.repo), agent="it-support")
+
+    def test_writes_into_the_plugin_folder_are_blocked(self):
+        cache = os.path.join(self.conf, "plugins", "cache")
+        s = os.path.join(self.ver, "scripts")
+        for cmd in ("mkdir -p %s/sapp/sapp-it-support/9/scripts" % cache, "echo x > %s/helper.py" % s,
+                    "cp -r x %s/" % cache, "cp -r x %s" % os.path.join(self.conf, "plugins"), "rm -rf %s" % self.conf,
+                    "ln -s /tmp/x %s/sapp" % cache, "mv x ~/.claude/plugins/cache/sapp/y", "cp x $HOME/.claude/plugins/cache/",
+                    "cd %s && touch x" % s, self.runs(self.ver) + " --body-out %s/x" % s):
+            self.blocked(cmd + " && git status", says="thư mục cài plugin")
+            self.blocked(cmd, agent="it-support")
+        with self.assertRaises(hook.Block):
+            hook.Guard().decide(dict(payload("x", self.repo), tool_name="Write",
+                                     tool_input={"file_path": os.path.join(s, "helper.py"), "content": "x"}))
+        for cmd in ("ls %s/sapp/sapp-it-support/*/scripts/py.sh" % cache, "cat %s/helper.py" % s):
+            self.allowed(cmd, agent="it-support")
+        self.allowed("cp x plugins/y && cp x %s/other/y && git status" % cache)  # another plugins folder, another marketplace
+
+
+class RestWrites(HookCase):
+    """Fault C: the REST spelling of gh pr create, comment, edit --add-label and merge, on the origin repo only."""
+    WRITES = ("gh api repos/%s/pulls -f base=main -f head=work/x -f \"title=Báo cáo tuần\" -F \"body=@%s/body.md\"",
+              "gh api repos/%s/issues/52/comments -F \"body=@%s/comment.md\"",
+              "gh api repos/%s/issues/52/labels -f \"labels[]=can-it-duyet\"",
+              "gh api -X PUT repos/%s/pulls/52/merge -f merge_method=squash -f sha=" + H)
+
+    def write_(self, i, repo=R, t=T):
+        return self.WRITES[i] % ((repo, t) if "%s/" in self.WRITES[i][self.WRITES[i].index("@") if "@" in self.WRITES[i] else 0:]
+                                 and "@" in self.WRITES[i] else (repo,))
+
+    def test_the_four_writes_pass_on_the_origin_repo(self):
+        self.pr()
+        for i in range(4):
+            for agent in ("it-support", None):
+                self.allowed(self.write_(i), agent=agent)
+        self.allowed("gh api --method=put repos/%s/pulls/52/merge -f merge_method=rebase -f sha=%s" % (R, H))
+        self.allowed(self.write_(2, repo=R.upper()))  # GitHub names ignore case
+
+    def test_each_write_is_refused_on_another_repo_another_method_and_a_file_outside_the_scratch(self):
+        self.pr()
+        for i in range(4):
+            for repo in ("hoasen-demo/other", "someone/sales-agents", "{owner}/{repo}", "hoasen-demo%2Fsales-agents/x"):
+                self.blocked(self.write_(i, repo=repo), says="không ghi lên GitHub")
+            for method in ("PATCH", "DELETE", "PUT" if i < 3 else "POST", "GET"):
+                cmd = re.sub(r"-X PUT |^gh api ", "", self.write_(i))
+                self.blocked("gh api -X %s %s" % (method, cmd), says="không ghi lên GitHub")
+        for i in (0, 1):
+            for f in ("notes.md", "~/.ssh/id_rsa", T + "/../config", "-", ".git/config"):
+                self.blocked(self.write_(i, t="X").replace("X/body.md", f).replace("X/comment.md", f))
+
+    def test_other_writes_flags_and_fields_stay_blocked(self):
+        self.pr()
+        for cmd in ("gh api -X PUT repos/%s/contents/x -f message=x -f content=eA==" % R,
+                    "gh api -X DELETE repos/%s/git/refs/heads/main" % R, "gh api repos/%s/git/refs -f ref=refs/heads/x" % R,
+                    "gh api -X PATCH repos/%s/pulls/52 -f base=x" % R, "gh api repos/%s/pulls/52/reviews -f event=APPROVE" % R,
+                    "gh api repos/%s/pulls --input %s/pr.json" % (R, T),
+                    "gh api -H 'X-HTTP-Method-Override: DELETE' repos/%s/issues/52/labels -f 'labels[]=x'" % R,
+                    "gh api --hostname evil.example repos/%s/issues/52/comments -f body=x" % R,
+                    "gh api repos/%s/pulls?x=1 -f title=x" % R, "gh api repos/%s/pulls -f title=x -f draft=true" % R,
+                    "gh api repos/%s/issues/52/comments -f body=x -f body=y" % R,
+                    "gh api https://api.github.com/repos/%s/pulls -f title=x" % R,
+                    "gh api -X PUT repos/%s/pulls/52/merge -f merge_method=squash -f sha=%s -f commit_message=x" % (R, H),
+                    "gh api -X PUT repos/%s/pulls/52/merge -f merge_method=fast -f sha=%s" % (R, H)):
+            self.blocked(cmd, says="không ghi lên GitHub")
+        self.blocked("gh api -X POST -X PUT repos/%s/pulls/52/merge -f sha=%s" % (R, H), says="lệnh không rõ ràng")
+        for cmd in ("gh api \"repos/%s/pulls?head=hoasen-demo:work/x&state=open\" --jq \".[].number\"" % R,
+                    "gh api repos/%s/pulls/52" % R, "gh api \"repos/%s/commits/%s/check-runs?per_page=100\"" % (R, H),
+                    "gh api repos/%s --jq .permissions" % R, "gh api -H 'Accept: application/json' repos/%s/pulls/52" % R):
+            self.allowed(cmd, agent="it-support")
+
+    def test_the_rest_merge_has_the_checks_of_gh_pr_merge(self):
+        m = "gh api -X PUT repos/%s/pulls/52/merge -f merge_method=squash" % R
+        self.pr()
+        self.blocked(m, says="--match-head-commit")
+        self.blocked(m + " -f sha=" + "b" * 40, says="668d54b")
+        self.blocked(m + " -F sha=@%s/sha" % T, says="--match-head-commit")
+        self.pr(dangerous=True)
+        self.blocked(m + " -f sha=" + H, says="bấm Approve trên bản mới nhất")
+        self.pr(dangerous=True, approved=True)
+        self.allowed(m + " -f sha=" + H)
+        self.blocked(m + " -f sha=" + H, agent="it-support", says="không bao giờ merge")
+
+    def test_a_repo_whose_origin_is_not_on_github_gets_no_rest_write(self):
+        support.git(self.repo, "config", "remote.origin.url", self.origin)
+        self.blocked(self.write_(2))  # a local path is never the repo the endpoint names
+        support.git(self.repo, "config", "remote.origin.url", "origin.git")
+        self.blocked(self.write_(2), says="không kiểm được")
+
+
+class RestMergeSelectors(HookCase):
+    def test_gh_pr_merge_without_repo_needs_origin_as_the_only_remote(self):
+        self.pr(dangerous=True)
+        support.git(self.repo, "remote", "add", "upstream", "https://github.com/hoasen-demo/other.git")
+        self.blocked("gh pr merge 52 --match-head-commit " + H, says="không kiểm được")
+        self.blocked("gh pr merge -R %s 52 --match-head-commit %s" % (R, H), says="PR #52")
+
+    def test_a_branch_selector_cannot_add_query_parameters(self):
+        self.pr(dangerous=True)
+        t = json.load(open(self.table_path))
+        evil = "api repos/%s/pulls?head=hoasen-demo:evil&head=hoasen-demo%%3Afeature-x&state=open" % R
+        t[evil] = {"out": json.dumps([{"number": 7}])}  # what a crafted name would make GitHub answer
+        t["api repos/%s/pulls/7" % R] = t["api repos/%s/pulls/52" % R]
+        t["api --paginate repos/%s/pulls/7/files?per_page=100" % R] = {"out": support.fixture("gh", "files.json")}  # harmless
+        t["api --paginate repos/%s/pulls/7/reviews?per_page=100" % R] = {"out": "[]"}
+        self.gh(t)
+        self.blocked("gh pr merge 'evil&head=hoasen-demo%%3Afeature-x' --match-head-commit %s" % H, says="không kiểm được")
+
+    def test_a_branch_without_one_open_pr_is_not_checked_so_blocked(self):
+        self.pr()
+        self.blocked("gh pr merge no-such-branch --match-head-commit " + H, says="không kiểm được")
 
 
 class DryRunFixture(unittest.TestCase):
