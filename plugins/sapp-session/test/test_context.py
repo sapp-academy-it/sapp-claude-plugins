@@ -221,7 +221,8 @@ class Measure(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         odd = ("claude-%s/../x" % MARK, "Claude-Opus", None, "x" * 200, "claude-du-an-%s-mua-lai" % MARK, "claude-%s" % MARK,
-               "claude-opus-%s" % MARK, "claude-opus", "us.anthropic.claude-opus-5-5-v1:0")
+               "claude-opus-%s" % MARK, "claude-opus", "us.anthropic.claude-opus-5-5-v1:0",
+               "claude-opus-84912345-67890123-11112222", "claude-opus-5-5-123")  # digits a gateway alias chose
         good = ("claude-sonnet-5-5", "claude-haiku-4-5-20251001", "claude-3-5-sonnet-20241022", "claude-3-haiku-20240307")
         lines = [tool_use("Bash", {}, "t%d" % i, "m%d" % i, model=m) for i, m in enumerate(odd + good)]
         lines.append(tool_use("Bash", {}, "t99", "m99", model="<synthetic>"))
@@ -229,7 +230,26 @@ class Measure(unittest.TestCase):
         self.assertEqual(sorted({k.rsplit(".", 1)[0] for k in got if k.startswith("model.")}),
                          ["model.claude-3-5-sonnet-20241022", "model.claude-3-haiku-20240307",
                           "model.claude-haiku-4-5-20251001", "model.claude-sonnet-5-5", "model.other"])
-        self.assertEqual((got["model.other.requests"], got["requests"]), (9, 13))
+        self.assertEqual((got["model.other.requests"], got["requests"]), (11, 15))
+
+    def test_at_most_8_model_keys_the_rest_is_other(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lines = [tool_use("Bash", {}, "t%d" % i, "m%d" % i, model="claude-opus-%d" % i) for i in range(12)]
+        got = session.measure(write(tmp, lines), SID)
+        self.assertEqual((len([k for k in got if k.endswith(".requests")]), got["model.other.requests"]), (9, 4))
+
+    def test_a_pasted_image_over_the_line_limit_still_counts_its_prompt(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pasted = prompt("x")
+        pasted["message"]["content"] = [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                                    "data": "iVBOR" * ((3 << 20) // 5)}},
+                                        {"type": "text", "text": "what is this"}]
+        pasted["timestamp"] = "2026-12-15T08:00:00.000Z"
+        later = dict(prompt("ok"), timestamp="2026-12-15T08:01:30.000Z")
+        got = session.measure(write(tmp, [pasted, later]), SID)
+        self.assertEqual((got["turns"], got["ctx.user_prompt.chars"], got["unknown_lines"], got["duration_s"]), (2, 14, 0, 90))
 
     def test_mcp_tools_called_but_never_listed_are_counted_not_zero(self):
         tmp = tempfile.mkdtemp()
@@ -363,6 +383,18 @@ class Send(ContextCase):
         with mock.patch.object(session, "measure", measure_while_another_stop_sends):
             self.run_ctx()
         self.assertEqual([r["seq"] for r in self.records()], [1])
+
+    def test_a_stop_killed_while_measuring_makes_the_next_stops_wait_ten_minutes(self):
+        t0 = 1765800000.0
+        with mock.patch.object(session, "measure", side_effect=SystemExit):  # the hook timeout kills the measure
+            with self.assertRaises(SystemExit):
+                self.run_ctx(now=lambda: t0)
+        with mock.patch.object(session, "measure", side_effect=AssertionError("measured again")):
+            self.run_ctx(now=lambda: t0 + 599)
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "sessions")), [SID + ".json"])  # no lock left behind
+        self.run_ctx(now=lambda: t0 + 601)
+        self.assertEqual([r["seq"] for r in self.records()], [1])
+        self.assertNotIn("context_retry_at", self.state())
 
     def test_reasons(self):
         cases = [({"CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT": ""}, {}, "no_endpoint"),
@@ -511,6 +543,25 @@ class Cost(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", "-B", "-c", code, path], capture_output=True, text=True, timeout=60)
         took, peak_kb = p.stdout.split()
         return float(took), int(peak_kb) / 1024
+
+    def test_a_file_of_a_million_tiny_requests_stops_at_the_entry_cap(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, SID + ".jsonl")
+        with open(path, "w") as f:
+            f.writelines('{"type":"assistant","message":{"id":"%d","model":"claude-opus-%d","usage":{},'
+                         '"content":[{"type":"tool_use","id":"t%d","name":"Read","input":{"file_path":"/%d"}}]}}\n'
+                         % (i, i, i, i) for i in range(1000000))
+        code = ("import resource, sys, time, json; sys.path.insert(0, %r); import session; t = time.time(); "
+                "a = session.measure(sys.argv[1], %r); body = json.dumps(session.otlp('e', a, 0)); "
+                "print(time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, a.get('truncated'), len(a), "
+                "len(body))" % (SCRIPTS, SID))
+        p = subprocess.run([sys.executable, "-I", "-B", "-c", code, path], capture_output=True, text=True, timeout=120)
+        took, peak_kb, truncated, keys, body = p.stdout.split()
+        print("\n%d MB of tiny requests: %.2f s, peak %.0f MB, %s keys, body %s bytes"
+              % (os.path.getsize(path) >> 20, float(took), int(peak_kb) / 1024, keys, body))
+        self.assertEqual((truncated, int(keys) < 80), ("1", True))
+        self.assertLess(int(peak_kb) / 1024, 200)
 
     def test_hostile_shapes_stay_under_200_mb_and_5_seconds(self):
         """Many requests with bloated usage, and a line at the line limit that json.loads blows up, both from a 20 MB file."""

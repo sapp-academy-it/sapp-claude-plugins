@@ -38,7 +38,7 @@ Intent là một task (không có AC đánh số của story); các AC dưới �
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` | số | tổng `usage` mỗi request (mỗi `message.id` một lần), cả subagent |
 | `max_context_tokens` | số | lớn nhất của input + cache_read + cache_creation một request, phiên chính |
 | `first_context_tokens` | số | của request đầu tiên phiên chính |
-| `model.<id>.requests`, `model.<id>.output_tokens` | số | theo mô hình; `<id>` chỉ nhận `claude-` + họ mô hình (opus/sonnet/haiku/fable) + số, khác thì gộp vào `other` (một bí danh gateway là chữ tự do) |
+| `model.<id>.requests`, `model.<id>.output_tokens` | số | theo mô hình; `<id>` chỉ nhận `claude-` + họ mô hình (opus/sonnet/haiku/fable) + số phiên bản 1-2 chữ số + ngày 8 chữ số tuỳ chọn, tối đa 8 mã, khác thì gộp vào `other` (một bí danh gateway là chữ tự do) |
 | `ctx.<kind>.chars`, `ctx.<kind>.tokens` | số | ước tính cái đã vào ngữ cảnh, `<kind>`: `tool_read`, `tool_bash`, `tool_search`, `tool_web`, `tool_mcp`, `tool_other`, `user_prompt`, `claude_text` (chữ và đầu vào lời gọi công cụ, không tính thinking), `attachment` (phụ lục và nhắc hệ thống), `skill`, `compact_summary` |
 | `ratio_source` | `session_fit` \| `fixed_4` | `tokens = chars / ratio`; `session_fit` khi khớp được tỉ lệ từ chính phiên (độ tăng ngữ cảnh giữa các request so với số ký tự thêm vào, đủ ≥ 10.000 token và tỉ lệ trong 1,5-6), không thì 4 |
 | `chars_per_token` | số | tỉ lệ đã dùng (một chữ số thập phân) |
@@ -48,14 +48,14 @@ Intent là một task (không có AC đánh số của story); các AC dưới �
 | `rereads` | số | lần Read một tệp đã đọc trong phiên (so trong bộ nhớ, không lưu tên) |
 | `cache_breaks` | số | request có input + cache_creation > 100.000 token |
 | `unknown_lines` | số | dòng không đọc được hoặc kiểu dòng chưa biết |
-| `truncated` | 1 | chỉ có khi transcript vượt giới hạn đọc (256 MB) hoặc đo quá 20 s; dòng > 2 MB bị bỏ qua, đếm vào `unknown_lines` |
+| `truncated` | 1 | chỉ có khi transcript vượt 256 MB, đo quá 20 s, hoặc quá 500.000 mục giữ trong bộ nhớ; dòng > 32 MB, hay > 2 MB sau khi bỏ base64, đếm vào `unknown_lines` |
 
 Khoá nào không đo được thì vắng, không đoán.
 
 ### Khi nào gửi (thiết kế)
 
 - `SessionEnd`: hook trả về ngay, tách một tiến trình nền độc lập (phiên tiến trình mới) tự đo và gửi (`trigger` = `end`): tài liệu hooks cho `SessionEnd` thời hạn mặc định 1,5 giây và khuyên "start a fully detached process from the hook" cho việc phải sống lâu hơn phiên.
-- `Stop` (chạy nền, `async`): gửi ở Stop đầu tiên của phiên, sau đó khi đã ≥ 30 phút kể từ lần gửi thành công trước; kiểm bằng tệp trạng thái, không đọc transcript khi chưa tới hạn. Gửi ngay ở Stop đầu để một phiên đóng đột ngột (không có `SessionEnd`) vẫn có bản ghi; transcript lúc đó còn nhỏ nên rẻ.
+- `Stop` (chạy nền, `async`): giữ lượt dưới khoá trước khi đo (đặt `context_retry_at`), nên Stop chạy song song hay Stop kế sau một Stop bị giết chờ 10 phút; gửi ở Stop đầu tiên của phiên, sau đó khi đã ≥ 30 phút kể từ lần gửi thành công trước; kiểm bằng tệp trạng thái, không đọc transcript khi chưa tới hạn. Gửi ngay ở Stop đầu để một phiên đóng đột ngột (không có `SessionEnd`) vẫn có bản ghi; transcript lúc đó còn nhỏ nên rẻ.
 - Lỗi gửi: thử lại ở lần kích hoạt sau, sớm nhất 10 phút; `SessionEnd` luôn thử một lần.
 - Lý do riêng của bản ghi số liệu: `context_reason`, thêm mã `no_transcript` (hook không chỉ tới `<session_id>.jsonl` đọc được).
 - Xem trước tại máy (coordinator yêu cầu khi duyệt): `session.py dry-run <transcript.jsonl>` in các thuộc tính một bản ghi lúc kết thúc phiên sẽ mang, không mạng, không ghi gì.

@@ -41,14 +41,18 @@ AXIOM_HOSTS = ("api.axiom.co", "us-east-1.aws.edge.axiom.co", "eu-central-1.aws.
 CONTEXT_EVENT = "sapp.session_context"
 CONTEXT_EVERY = 1800  # seconds between two context records of a running session (sent at a Stop)
 READ_LIMIT = 256 << 20  # transcript bytes read per measure, subagents included; beyond it the record says truncated
-LINE_LIMIT = 2 << 20  # a longer transcript line is skipped and counted as unknown (json.loads of `{},{},…` takes ~55x its size)
+LINE_LIMIT = 2 << 20  # a longer line, once base64 is dropped, is skipped as unknown (json.loads of `{},{},…` takes ~55x it)
+RAW_LINE_LIMIT = 32 << 20  # a longer line is skipped unread: base64 of a pasted image or a PDF read fits under it
 MEASURE_SECONDS = 20  # a measure stops here and says truncated; the Stop hook is killed at 30 s
 INT64_MAX = (1 << 63) - 1
 BIG = {"read": 20000, "bash": 10000, "mcp": 10000}  # characters of one tool result that count as big_<kind>
 CACHE_BREAK = 100000  # tokens of one request not read from cache
 # a model family and digits only, so a gateway alias a person typed cannot leave as a key; any other id is sent as `other`
-MODEL_ID = re.compile(r"claude-(?:(?:opus|sonnet|haiku|fable)(?:-[0-9]{1,8}){1,4}|(?:[0-9]{1,8}-){1,3}(?:opus|sonnet|haiku)"
-                      r"(?:-[0-9]{1,8})?)\Z")
+MODEL_ID = re.compile(r"claude-(?:(?:opus|sonnet|haiku|fable)-[0-9]{1,2}(?:-[0-9]{1,2})?|[0-9]{1,2}(?:-[0-9]{1,2})?-(?:opus|"
+                      r"sonnet|haiku))(?:-[0-9]{8})?\Z")  # version numbers of 1-2 digits and an optional date
+MAX_MODELS = 8  # distinct model keys in one record; any further model counts as `other`
+MAX_ENTRIES = 500000  # requests, tool calls, paths and MCP names held in memory; past it the record says truncated
+BASE64 = re.compile(rb'"[A-Za-z0-9+/=]{1000,}"')  # an image or document payload: no characters of context, dropped unparsed
 TOOL_KIND = {"Read": "read", "NotebookRead": "read", "Bash": "bash", "BashOutput": "bash", "PowerShell": "bash",
              "Grep": "search", "Glob": "search", "LS": "search", "WebFetch": "web", "WebSearch": "web"}
 KINDS = ("tool_read", "tool_bash", "tool_search", "tool_web", "tool_mcp", "tool_other", "user_prompt", "claude_text",
@@ -245,10 +249,10 @@ def size(node):
 
 
 def lines(path, budget, deadline):
-    """Each line of `path` as bytes, or None for a line longer than LINE_LIMIT (skipped); budget[0] is what is left to read.
-    OverflowError when the budget or the time (time.monotonic() past `deadline`) runs out."""
+    """Each line of `path` as bytes with base64 payloads dropped, or None for a line still longer than LINE_LIMIT (skipped);
+    budget[0] is what is left to read. OverflowError when the budget or the time (time.monotonic() past `deadline`) runs out."""
     def take(f):
-        chunk = f.readline(LINE_LIMIT + 1)
+        chunk = f.readline(RAW_LINE_LIMIT + 1)
         budget[0] -= len(chunk)
         if budget[0] < 0 or time.monotonic() > deadline:
             raise OverflowError
@@ -258,10 +262,13 @@ def lines(path, budget, deadline):
             line = take(f)
             if not line:
                 return
-            if len(line) > LINE_LIMIT:
+            if len(line) > RAW_LINE_LIMIT:
                 while line and not line.endswith(b"\n"):
                     line = take(f)
                 line = None
+            elif len(line) > LINE_LIMIT:
+                line = BASE64.sub(b'""', line)
+                line = line if len(line) <= LINE_LIMIT else None
             yield line
 
 
@@ -277,6 +284,7 @@ class Measure:
         self.tools, self.skills, self.paths = {}, set(), set()  # hash of tool call id -> tool kind; Skill call ids; paths read
         self.mcp = self.skills_listed = None  # absent until the transcript names them
         self.times = None  # (first, last) of the main transcript
+        self.models = set()
         self.steps, self.since = [], 0  # (message id hash, context tokens, input characters before it) of each main request
         self.truncated = False
 
@@ -290,6 +298,8 @@ class Measure:
                     self.line(d, main and not d.get("isSidechain"))
                 except Exception:
                     self.n["unknown_lines"] += 1
+                if len(self.requests) + len(self.tools) + len(self.paths) + len(self.mcp or ()) > MAX_ENTRIES:
+                    raise OverflowError
         except OverflowError:
             self.truncated = True
         except OSError:
@@ -349,6 +359,9 @@ class Measure:
             self.steps.append((key, context_tokens(usage), self.since))
             self.since = 0
         model = model if isinstance(model, str) and MODEL_ID.match(model) else "other"
+        if model not in self.models and len(self.models) >= MAX_MODELS:
+            model = "other"
+        self.models.add(model)
         # the last line of an answer carries its final usage
         self.requests[key] = (model, main) + tuple(count(usage.get(k)) for k in USAGE)
 
@@ -503,9 +516,28 @@ def context(mode, raw, data, session_id, folder, path, env, now):
         return
     if end and mode == "context":
         return detach(raw)
-    attrs = None if skip else measure(data.get("transcript_path"), session_id)
     os.makedirs(folder, exist_ok=True)
     lock = os.path.join(folder, session_id + ".lock")  # the title's lock: one writer of the session's state at a time
+
+    def unlock():
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+    if not skip and not end:
+        # a Stop takes its turn before the measure: a Stop running beside it, or the next one after this one is killed at
+        # the hook timeout, waits RETRY_AFTER instead of measuring and sending again
+        if not claim(lock, now()):
+            return
+        try:
+            state = load(path)
+            if now() - seconds(state.get("context_sent_at")) < CONTEXT_EVERY or now() < seconds(state.get("context_retry_at")):
+                return
+            state["context_retry_at"] = now() + RETRY_AFTER
+            save(path, state)
+        finally:
+            unlock()
+    attrs = None if skip else measure(data.get("transcript_path"), session_id)
     deadline = now() + (10 if end else 0)  # the last record of the session waits for a title send to finish
     while not claim(lock, now()):
         if now() >= deadline:
@@ -513,8 +545,6 @@ def context(mode, raw, data, session_id, folder, path, env, now):
         time.sleep(0.2)
     try:
         state = load(path)
-        if not end and not skip and now() - seconds(state.get("context_sent_at")) < CONTEXT_EVERY:
-            return  # another Stop sent while this one was measuring
         if skip or attrs is None:
             state.update(info, context_reason=skip or "no_transcript")
         else:
@@ -524,15 +554,13 @@ def context(mode, raw, data, session_id, folder, path, env, now):
             state = load(path)
             if why is None:
                 state.update(info, context_seq=seq, context_sent_at=now(), context_reason="sent")
+                state.pop("context_retry_at", None)
             else:
                 bad = raw_headers.strip() and not headers and why.startswith("http_4")
                 state.update(info, context_retry_at=now() + RETRY_AFTER, context_reason="bad_headers" if bad else why)
         save(path, state)
     finally:
-        try:
-            os.remove(lock)
-        except OSError:
-            pass
+        unlock()
 
 
 def main(mode, raw, env, now=time.time):
