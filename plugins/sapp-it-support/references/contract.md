@@ -1,7 +1,8 @@
-# Hợp đồng giữa sapp-it-support (lớp 1) và hook riêng của repo (lớp 2)
+# Hợp đồng giữa sapp-it-support và bộ cài của IT
 
-Plugin `sapp-it-support` cài trên máy mọi nhân viên. Bộ cài của IT (lớp 2) đặt một dấu vào repo phòng ban; plugin đọc dấu đó để bật
-phần chặn merge và đẩy. Hai bên giữ đúng hợp đồng này; đổi gì thì đổi cả hai bên.
+Plugin `sapp-it-support` cài trên máy mọi nhân viên và là rào duy nhất: repo phòng ban không mang hook hay guard riêng. Bộ cài của
+IT chỉ đặt một dấu vào repo phòng ban; plugin đọc dấu đó để bật phần chặn merge, đẩy và phần giữ cấu hình IT của repo. Hai bên giữ
+đúng hợp đồng này; đổi gì thì đổi cả hai bên.
 
 ## Dấu
 
@@ -27,7 +28,7 @@ File `.vibemaestro/it-support.json` ở gốc git của repo (thư mục `git re
 | `extra_dangerous` | không | glob thêm vào vùng cần IT duyệt |
 | `default_branch` | có | nhánh chính. Vắng hay sai dạng: mọi lệnh đẩy trong repo bị chặn (rào không đoán nhánh chính từ cấu hình Git trên máy). `main` và `master` luôn được bảo vệ thêm |
 
-Khoá lạ bị bỏ qua (lớp 2 được thêm khoá). Một khoá sai kiểu hay sai dạng lấy giá trị mặc định an toàn: không người duyệt nào được
+Khoá lạ bị bỏ qua. Một khoá sai kiểu hay sai dạng lấy giá trị mặc định an toàn: không người duyệt nào được
 tính, `language` `vi`, liên hệ "kênh liên hệ nội bộ của IT", glob sai bị bỏ. Có file dấu, dù hỏng, là repo có dấu: một dấu hỏng không
 tắt được phần chặn.
 
@@ -46,27 +47,27 @@ cũng tính. `merge.deny_globs` không đọc được thì không quyết đư�
 
 ## Ai làm gì
 
-| | Lớp 1: plugin `sapp-it-support` | Lớp 2: hook riêng của repo |
-| :--- | :--- | :--- |
-| Ở đâu | máy mọi nhân viên, mọi repo | chỉ repo IT đã cài |
-| Xét | lệnh Bash nhắc git, gh, curl, wget, lệnh web; Edit/Write vào đường dẫn có chữ git; mọi lệnh của agent `it-support` | mọi lời gọi tool |
-| Chặn secret khi `git add`/`git commit` | mọi repo | theo bộ cài của IT |
-| Chặn merge/đẩy nguy hiểm | chỉ repo có dấu (và mọi repo với agent `it-support`) | có |
-| Đẩy | chỉ dạng `git push [-u] <remote> <nhánh>` hay `<nguồn>:<nhánh>`, nhánh đích không phải nhánh chính, remote không có cấu hình `mirror` hay `push`; cấu hình Git trên máy không bao giờ làm một lệnh đẩy được qua | có |
-| `git config` ghi | chỉ `user.name`, `user.email`, `core.autocrlf`, `core.longpaths`, `core.quotepath`, `init.defaultBranch`, `pull.rebase`, `push.autoSetupRemote` | theo bộ cài của IT |
-| Ghi vào thư mục `.git` (lệnh shell, Edit/Write) | chặn, trừ thư mục tạm `.git/sapp-it-support/` của agent (chuyển hướng `>`, `mkdir`, tham số của script trợ giúp và của `gh`) | có |
-| Ghi vào thư mục cài plugin của Claude Code (`<thư mục cấu hình>/plugins/cache/sapp/…`) | chặn khi xét chặt | có |
-| Ghi GitHub bằng `gh api` | chỉ bốn lệnh REST trên đúng repo `origin`: tạo PR, bình luận, gắn nhãn, merge (xét như `gh pr merge`); tệp gửi kèm chỉ từ thư mục tạm | có |
-| Chặn sửa `.claude/`, `.vibemaestro/`, tool MCP | không | có |
-| Thư mục hook không theo được (`cd $D`) | giữ trạng thái thư mục trước đó | tính là có dấu (bản lớp 2 đặt `STRICT_UNKNOWN_DIR = True` trong `scripts/hook.py`) |
-| Khi chính nó lỗi (không Python, hết giờ, crash) | cho qua | chặn |
+| | Plugin `sapp-it-support` |
+| :--- | :--- |
+| Ở đâu | máy mọi nhân viên, mọi repo |
+| Xét | trong repo có dấu: mọi lệnh Bash và mọi Edit/Write; ở chỗ khác: lệnh Bash nhắc git, gh, curl, wget, lệnh web, `.claude` hay `.vibemaestro`, Edit/Write vào đường dẫn có chữ git; mọi lệnh của agent `it-support` |
+| Chặn secret khi `git add`/`git commit` | mọi repo |
+| Chặn merge/đẩy nguy hiểm | chỉ repo có dấu (và mọi repo với agent `it-support`) |
+| Đẩy | chỉ dạng `git push [-u] <remote> <nhánh>` hay `<nguồn>:<nhánh>`, nhánh đích không phải nhánh chính, remote không có cấu hình `mirror` hay `push`; nhánh đang theo dõi một nhánh khác tên phải viết rõ đích (`<nhánh>:<nhánh>`); cấu hình Git trên máy không bao giờ làm một lệnh đẩy được qua |
+| `git config` ghi | chỉ `user.name`, `user.email`, `core.autocrlf`, `core.longpaths`, `core.quotepath`, `init.defaultBranch`, `pull.rebase`, `push.autoSetupRemote` |
+| Ghi vào thư mục `.git` của repo (lệnh shell, Edit/Write) | chặn, trừ thư mục tạm `sapp-it-support` của agent trong `.git` (chuyển hướng `>`, tham số của script trợ giúp và của `gh`); script trợ giúp tự tạo thư mục này |
+| Sửa, chuyển, xoá `.claude/` và `.vibemaestro/` ở gốc repo có dấu | chặn với mọi phiên, mọi lệnh không chỉ đọc nêu tên chúng (kể cả qua `..`, symlink, hoa thường, tên ngắn `CLAUDE~1`) và Edit/Write; cùng tên ở chỗ khác (`~/.claude`, thư mục con) không bị xét |
+| Ghi GitHub bằng `gh api` | chỉ bốn lệnh REST trên đúng repo `origin`: tạo PR, bình luận, gắn nhãn, merge (xét như `gh pr merge`); tệp gửi kèm chỉ từ thư mục tạm |
+| Đường dẫn ngoài repo (thư mục nhà, `~/.claude`, thư mục cài plugin, `$CLAUDE_CONFIG_DIR`) | không xét |
+| Thư mục hook không theo được (`cd $D`) | giữ trạng thái thư mục trước đó |
+| Khi chính nó lỗi (không Python, hết giờ, crash) | cho qua |
 
-Agent `it-support` làm mọi việc ghi Git/GitHub bằng lệnh `git`/`gh api` REST viết thẳng (phiên claude.ai/code trên cloud không có
-GraphQL); script trợ giúp của nó (`scripts/helper.py`) chỉ đọc file agent đã ghi và không bao giờ chạy git, gh hay mở mạng. Lớp 1
-tin script nằm cạnh chính nó; lớp 2 chỉ tin bản Claude Code cài từ marketplace `sapp`
-(`<thư mục cấu hình Claude>/plugins/cache/sapp/sapp-it-support/<phiên bản>/scripts/`, thư mục cấu hình là `$CLAUDE_CONFIG_DIR` hay
-`~/.claude`), xét cả đường viết ra lẫn đường đã giải symlink; bản trong repo hay ở chỗ khác bị chặn. Hai bên không dựa vào script để ghi.
+Agent `it-support` làm mọi việc ghi Git/GitHub bằng lệnh `git`/`gh api` REST viết thẳng, mỗi lần gọi Bash một lệnh (phiên
+claude.ai/code trên cloud không có GraphQL); script trợ giúp của nó (`scripts/helper.py`) chỉ đọc file agent đã ghi, tự tạo thư mục
+tạm và không bao giờ chạy git, gh hay mở mạng. Hook chỉ tin script nằm cạnh chính nó, gọi một mình (không nối với lệnh khác), xét cả
+đường viết ra lẫn đường đã giải symlink. Plugin không dựa vào script để ghi.
 
-Giới hạn của lớp 1 (lưới sau là lớp 2 và review trên GitHub): lệnh không có chữ git, gh, curl, wget hay lệnh web đi qua bộ lọc đầu
-(`$G push origin main`, `rg --pre ./x.sh foo`); `http PUT …` của httpie không bị xét là ghi lên GitHub. `git merge main` trên nhánh
-làm việc được phép: nó không đụng nhánh chính.
+Giới hạn (lưới sau là review trên GitHub): ở repo không có dấu, lệnh không có chữ git, gh, curl, wget hay lệnh web đi qua bộ lọc đầu
+(`$G push origin main`, `rg --pre ./x.sh foo`); ở repo có dấu, lệnh hook không đọc rõ mà không nêu git, gh, `.claude` hay
+`.vibemaestro` vẫn được cho qua để không chặn việc thường; `http PUT …` của httpie không bị xét là ghi lên GitHub. `git merge main`
+trên nhánh làm việc được phép: nó không đụng nhánh chính. Rào chỉ chạy khi plugin bật và hook chạy được: nó cho qua khi chính nó lỗi.

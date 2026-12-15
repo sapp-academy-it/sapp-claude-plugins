@@ -12,6 +12,7 @@
     {
       "name": "sapp-it-support",
       "source": "./plugins/sapp-it-support",
+      "version": "0.2.0",
       "description": "Hỗ trợ Git và GitHub cho mọi nhân viên SAPP: agent it-support lưu việc, gửi PR, merge PR thường và chuyển PR cần IT duyệt cho IT; luật đóng góp và an toàn dữ liệu; chặn lưu mật khẩu, khoá, file quá lớn"
     },
     {
