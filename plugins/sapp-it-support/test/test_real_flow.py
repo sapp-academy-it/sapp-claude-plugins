@@ -38,10 +38,15 @@ class Installed(support.RepoCase):
         self.scripts = scripts
         self.py_sh = os.path.join(scripts, "py.sh")
 
-    def hook(self, cmd, cwd=None):
-        """(exit code, stderr) of the installed hook judging an it-support agent's Bash call."""
-        d = support.fixture_json("hook", "bash-agent.json")
-        d.update(tool_name="Bash", tool_input={"command": cmd, "description": "x"}, cwd=cwd or self.repo, agent_type=AGENT)
+    def hook(self, cmd, cwd=None, agent=AGENT, file=None):
+        """(exit code, stderr) of the installed hook judging a Bash call (of the it-support agent, or with agent=None of the main
+        session), or with file= a Write of that file."""
+        d = support.fixture_json("hook", "bash-agent.json" if agent else "bash.json")
+        d.update(tool_name="Bash", tool_input={"command": cmd, "description": "x"}, cwd=cwd or self.repo)
+        if agent:
+            d["agent_type"] = agent
+        if file:
+            d.update(tool_name="Write", tool_input={"file_path": file, "content": "x"})
         p = subprocess.run(["sh", self.py_sh, "hook.py"], input=json.dumps(d), capture_output=True, text=True, env=self.env)
         return p.returncode, p.stderr.strip()
 
@@ -94,6 +99,32 @@ class FieldReplay(Installed):
         self.replay()
 
 
+class OnlyGuard(Installed):
+    """The plugin's hook is a marked repo's only guard: IT's setup at the repo root is refused for the main session too, even for
+    a command naming no git (here through a link); the person's own config folder outside the repo is not judged."""
+
+    def setUp(self):
+        super().setUp()
+        self.use(self.put_plugin(os.path.join(self.conf, "plugins", "cache")))
+        os.makedirs(os.path.join(self.repo, ".claude"))
+        os.symlink(os.path.join(self.repo, ".claude"), os.path.join(self.repo, "c"))
+
+    def test_the_repos_setup_is_refused_and_the_config_folder_passes(self):
+        for cmd, file, rc in (("x", os.path.join(self.repo, ".claude", "x.json"), 2), ("rm c/x", None, 2),
+                              ("rm -rf .vibemaestro", None, 2), ("x", os.path.join(self.conf, "x.json"), 0),
+                              ("rm -rf %s" % os.path.join(self.conf, "plugins", "cache", "sapp"), None, 0),
+                              ("x", os.path.join(self.home, "notes.md"), 0), ("npm test", None, 0)):
+            got = self.hook(cmd, agent=None, file=file)
+            self.assertEqual(got[0], rc, (cmd, file, got[1]))
+            if rc:
+                self.assertIn("cấu hình IT của repo", got[1])
+
+    def test_an_unmarked_repo_is_not_judged(self):
+        os.remove(os.path.join(self.repo, ".vibemaestro", "it-support.json"))
+        self.assertEqual(self.hook("rm c/x", agent=None), (0, ""))
+        self.assertEqual(self.hook("x", agent=None, file=os.path.join(self.repo, ".claude", "x.json")), (0, ""))
+
+
 def sections():
     """{heading: [command spans]} of SKILL.md: every `…` span that is a git, gh or HELPER command."""
     with open(SKILL, encoding="utf-8") as f:
@@ -115,6 +146,8 @@ class SkillFlow(Installed):
         os.makedirs(place)
         os.rename(self.repo, os.path.join(place, "bán hàng"))
         self.repo = os.path.join(place, "bán hàng")
+        # a push naming only the branch would land on the branch it tracks (main, after switch -c N origin/main)
+        support.git(self.repo, "config", "push.default", "upstream")
         self.cwd = os.path.join(self.repo, "bao-cao")
         os.makedirs(self.cwd)
         self.use(self.put_plugin(os.path.join(self.conf, "plugins", "cache")))
@@ -174,8 +207,10 @@ class SkillFlow(Installed):
     def send(self):
         s = "Gửi lên / tạo PR (\"gửi lên\", \"tạo PR\", \"nộp\")"
         self.assertEqual(self.run_step(s, 'git -C "<R>" status --porcelain=v1'), "")
+        main = support.git(self.origin, "rev-parse", "refs/heads/main")
         self.run_step(s, 'git -C "<R>" push')
         self.assertEqual(support.git(self.origin, "rev-parse", "refs/heads/" + self.v["B"]), support.git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(support.git(self.origin, "rev-parse", "refs/heads/main"), main)
         self.run_step(s, 'git -C "<R>" diff')
         self.assertEqual(self.run_step(s, "HELPER prepare-pr").splitlines()[0], "normal")
         url = "https://github.com/%s/pull/7" % support.REPO

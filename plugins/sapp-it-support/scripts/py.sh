@@ -5,6 +5,21 @@
 # Python, a crash or any exit but hook.py's block code 3 lets the call through (exit 0); 3 becomes 2, which blocks.
 dir=$(dirname "$0")
 script=$1
+# the call's folder, or one above it up to its git root, holds the IT marker: hook.py judges every call there (IT's setup of the
+# repo is protected from any command); a cwd it cannot read as a plain path counts as marked
+marked() {
+  d=$(printf '%s' "$input" | sed -nE 's/.*"cwd"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p')
+  case "$d" in *'\u'*|*'\"'*) return 0 ;; esac
+  d=$(printf '%s' "$d" | sed 's/\\\\/\//g')
+  while [ -n "$d" ]; do
+    [ -f "$d/.vibemaestro/it-support.json" ] && return 0
+    [ -e "$d/.git" ] && return 1
+    up=$(dirname "$d")
+    [ "$up" = "$d" ] && return 1
+    d=$up
+  done
+  return 1
+}
 case "$script" in
   hook.py)
     shift
@@ -17,8 +32,8 @@ case "$script" in
         if command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
           printf '%s' "$input" |
             sed -nE 's/.*"(command|file_path|notebook_path)"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\2/p' |
-            tr -d "\"'\\\\^\`" | grep -qiE 'git|gh|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod'
-          [ $? -eq 1 ] && exit 0
+            tr -d "\"'\\\\^\`" | grep -qiE 'git|gh|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|claude|vibema'
+          [ $? -eq 1 ] && ! marked && exit 0
         fi ;;
     esac ;;
   helper.py) shift ;;

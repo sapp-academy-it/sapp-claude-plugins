@@ -7,14 +7,19 @@
     the it-support agent: no merge of a PR touching IT-review paths without an IT approval on its head; a push only as an explicit
     refspec to a branch that is not the main branch (git config is never trusted to allow one); no force-push; no GitHub writes by
     curl, nor by `gh api` beyond the REST spelling of the gh pr actions allowed here (REST_WRITES, on the origin repo only);
-    `git config` writes only for a few keys; no write into a `.git` folder or Claude Code's plugin folder (shell or Edit/Write),
-    except the agent's scratch folder in .git for its helper and gh; no indirect
+    `git config` writes only for a few keys; no write into the repo's `.git` folder (shell or Edit/Write), except the agent's
+    scratch folder in .git for its helper and gh; no push of a branch that tracks another branch without an explicit target; no indirect
     command that mentions git/gh in a form this file cannot read exactly. The it-support agent may run only git, gh, the plugin's helper and a few read-only commands, and never merges a
     PR that touches IT-review paths.
 
-A Bash command that does not name git, gh, curl, wget or a web cmdlet passes at once. Exit 0 lets the call through; exit 2 blocks
+(c) In a repo whose git root holds the marker, for every session: the repo's own <root>/.claude and <root>/.vibemaestro (IT's
+    setup) are not edited, moved or removed, by Edit/Write or by any command naming them (a `..` or a link that resolves there
+    too). The same names anywhere else (~/.claude, a sub-folder, the plugin cache) are not IT's and pass; so does anything outside
+    the repo.
+
+Outside a marked repo, a Bash command that does not name git, gh, curl, wget or a web cmdlet passes at once. Exit 0 lets the call through; exit 2 blocks
 it, the reason on stderr (hook.py exits BLOCK_EXIT, which py.sh turns into 2). Fail open: bad input, a crash or a missing Python lets the call through, because this hook runs for
-everyone and must never stop work that has nothing to do with Git; the repo's own guard (layer 2) is the one that fails closed.
+everyone and must never stop work that has nothing to do with Git. It is a marked repo's only guard: repos carry no guard of their own.
 Known limit: a program Claude writes and runs can still reach GitHub with the user's token. Python 3.9+, standard library only.
 """
 import glob
@@ -33,10 +38,11 @@ import itlib  # noqa: E402
 
 AGENTS = {"it-support", "sapp-it-support:it-support"}
 # Layer 1 (this plugin, every staff machine): a folder change the hook cannot resolve (cd $D) keeps the marking of the last folder
-# it knew. The repo's own copy of this guard (layer 2, installed only inside a marked repo, fail-closed) sets it to True: an
-# unknown folder then counts as marked.
+# it knew. A copy vendored into a repo (layer 2, no longer installed) set it to True: an unknown folder then counted as marked.
 STRICT_UNKNOWN_DIR = False
 FILE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+PROTECTED = {".claude", ".vibemaestro"}  # at the root of a marked repo: IT's setup of it
+PROTECTED_WORD = re.compile(r"claude|vibema", re.I)  # a command naming them is judged even where it names no git
 SCRATCH = "sapp-it-support"  # the agent's scratch folder inside .git (git rev-parse --git-path sapp-it-support); git never reads it
 GH_TIMEOUT = 20
 
@@ -154,7 +160,10 @@ MSG = {
         "no_default": "dấu IT của repo này thiếu default_branch nên chưa đẩy được; nhắn IT",
         "config": "chỉ được đổi các cài đặt Git sau: %s (lệnh: %s); cần đổi cài đặt khác thì nhắn IT",
         "git_dir": "không sửa trực tiếp thư mục .git (%s): đó là cấu hình riêng của Git; cần đổi gì thì nhắn IT",
-        "cache": "không sửa thư mục cài plugin của Claude Code (%s): Claude Code tự cài và cập nhật plugin; cần đổi gì thì nhắn IT",
+        "protected": "không sửa, chuyển hay xoá cấu hình IT của repo (%s): .claude và .vibemaestro ở gốc repo do IT cài; cần đổi gì "
+                     "thì nhắn IT",
+        "push_mapped": "nhánh %s đang theo dõi một nhánh khác trên GitHub, lệnh đẩy này có thể đẩy nhầm sang đó; viết rõ đích: "
+                       "git push -u origin %s:%s",
         "error": "rào của IT không kiểm được lệnh này (%s) nên chặn cho an toàn. Thử lại sau; nếu lặp lại, nhờ agent it-support "
                  "kiểm tra lỗi hoặc nhắn IT",
         "agent": "agent it-support chỉ chạy git, gh, script trợ giúp của plugin và vài lệnh chỉ đọc, viết thẳng (không biến, "
@@ -192,8 +201,10 @@ MSG = {
         "no_default": "this repo's IT marker has no default_branch, so pushing is off; message IT",
         "config": "only these Git settings may change: %s (command: %s); message IT for any other",
         "git_dir": "the .git folder is not to be edited directly (%s): it is Git's own setup; message IT if something must change",
-        "cache": "Claude Code's plugin folder is not to be edited (%s): Claude Code installs and updates plugins itself; message IT "
-                 "if something must change",
+        "protected": "IT's setup of this repo is not to be edited, moved or removed (%s): .claude and .vibemaestro at the repo root "
+                     "belong to IT; message IT if something must change",
+        "push_mapped": "branch %s tracks another branch on GitHub, so this push may land there; name the target: "
+                       "git push -u origin %s:%s",
         "error": "the IT guard could not check this command (%s), so it blocks to stay safe. Try again later; if it repeats, ask "
                  "the it-support agent to troubleshoot or message IT",
         "agent": "the it-support agent runs only git, gh, the plugin's helper and a few read-only commands, written plainly (no "
@@ -350,22 +361,31 @@ def installed(full, f):
     return os.path.isfile(full)
 
 
-def plugin_cache(p, cwd):
-    """p is, or leads to, where Claude Code installs marketplace sapp's plugins (the helper layer 2 trusts lives there): by name
-    (…/plugins/cache, …/plugins/cache/sapp/…) or, links resolved, the Claude config folder, its plugins and cache folders or
-    anything in cache/sapp. shortcut: a write into a folder above the config folder (cp -r x ~) is not seen; a program can
-    write there anyway (the known limit)."""
+def protected(p, cwd):
+    """p is, or lies in, the .claude or .vibemaestro folder at the root of a repo carrying the IT marker (by name, any case, with the
+    trailing dots or spaces or `:stream` Windows drops, by an 8.3 name, through `..` or a link): IT's setup of that repo. The same
+    names anywhere else (~/.claude, a sub-folder of the repo) are not IT's."""
     full = os.path.expanduser(p)
     full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
     for cand in (os.path.normpath(full), os.path.realpath(full)):
-        parts = [unicodedata.normalize("NFC", x).rstrip(" .").casefold() for x in cand.replace("\\", "/").split("/")]
-        if any(parts[k:k + 2] == ["plugins", "cache"] and parts[k + 2:k + 3] in ([], ["sapp"]) for k in range(len(parts))):
+        parts = cand.replace("\\", "/").split("/")
+        for k, seg in enumerate(parts):
+            n = unicodedata.normalize("NFC", seg).split(":")[0].rstrip(" .").casefold()
+            if (n in PROTECTED or re.match(r"^(claude|vibema)~\d", n)) and itlib.marked("/".join(parts[:k]) or "/"):
+                return True
+    return False
+
+
+def marked_up(cwd):
+    """cwd, or a folder above it up to the first one holding .git, carries the IT marker: py.sh's walk, without running git."""
+    d = os.path.normpath(cwd)
+    while True:
+        if itlib.marked(d):
             return True
-    conf = os.path.normcase(os.path.realpath(claude_dir()))
-    real = os.path.normcase(os.path.realpath(full))
-    zone = os.path.join(conf, "plugins", "cache")
-    return real in (conf, os.path.dirname(zone), zone) or real == os.path.join(zone, "sapp") or \
-        real.startswith(os.path.join(zone, "sapp") + os.sep)
+        up = os.path.dirname(d)
+        if os.path.exists(os.path.join(d, ".git")) or up == d:
+            return False
+        d = up
 
 
 def nul_list(out):
@@ -400,7 +420,7 @@ class Guard:
         cmd = ti.get("command")
         if not isinstance(cmd, str):
             return
-        if not self.agent and not mentions(cmd):
+        if not self.agent and not mentions(cmd) and not PROTECTED_WORD.search(cmd) and not marked_up(cwd):
             return
         self.home = cwd
         self.lang = itlib.config(self.root(cwd))["language"]
@@ -411,7 +431,8 @@ class Guard:
         except itlib.Fail as e:
             self.block("error", str(e)[:200])
         except Unclear as e:
-            if self.strict(cwd) or self.seen_strict:
+            # a command naming no git and no IT folder stays fail-open even in a marked repo: only (c) is judged on it
+            if (self.strict(cwd) or self.seen_strict) and (self.agent or mentions(cmd) or PROTECTED_WORD.search(cmd)):
                 raise Block(self.say("unclear") + (self.say("unclear_why", e) if str(e) else ""))
             if STAGES.search(flat(cmd)):  # (a) on a command it cannot read: every file a commit could take
                 root = self.root(cwd)
@@ -422,11 +443,10 @@ class Guard:
         """Edit/Write into a .git folder: blocked where (b) applies, for the repo of cwd or of that .git folder."""
         if not isinstance(p, str) or not p:
             return
-        hits = git_dirs(p, cwd)
-        if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or \
-                (git_config_file(p, cwd) or plugin_cache(p, cwd)) and self.strict(cwd):
+        hits = [h for h in git_dirs(p, cwd) if itlib.marked(h[0]) or os.path.normcase(h[0]) in self.homes(cwd)]
+        if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or protected(p, cwd):
             self.lang = itlib.config(self.root(cwd) or (hits[0][0] if hits else None))["language"]
-            self.block("git_dir" if hits or git_config_file(p, cwd) else "cache", p)
+            self.block("git_dir" if hits else "protected", p)
 
     def root(self, cwd):
         """The git root of cwd (cached), or None outside a repo."""
@@ -450,6 +470,24 @@ class Guard:
     def places(self, cwd):
         """Where a git command may really run: the folder the hook followed it to, and the session's folder."""
         return [c for c in dict.fromkeys([cwd if cwd else self.last, self.home]) if c]
+
+    def homes(self, cwd):
+        """The work trees whose .git a command here may not write: the repo of each place it may run in, and for a linked
+        worktree the main one (its gitdir lies in <main>/.git/worktrees/<name>). A .git anywhere else is not judged."""
+        out = set()
+        for place in self.places(cwd):
+            r = self.root(place)
+            if not r:
+                continue
+            out |= {os.path.normcase(os.path.normpath(r)), os.path.normcase(os.path.realpath(r))}
+            try:
+                with open(os.path.join(r, ".git"), encoding="utf-8") as f:
+                    line = f.readline()
+            except (OSError, UnicodeDecodeError):  # .git is a folder
+                continue
+            if line.startswith("gitdir:"):
+                out |= {os.path.normcase(h[0]) for h in git_dirs(line[len("gitdir:"):].strip(), r)}
+        return out
 
     def cfg(self, cwd):
         return itlib.config(self.root(cwd))
@@ -538,7 +576,7 @@ class Guard:
     def shell(self, cmd, cwd, depth):
         if depth > 3:
             raise Unclear("lồng quá sâu")
-        if depth and not self.agent and not mentions(cmd):
+        if depth and not self.agent and not mentions(cmd) and not PROTECTED_WORD.search(cmd) and not self.seen_strict:
             return
         segs = split(cmd)
         self.alone = self.alone and len(segs) == 1
@@ -595,8 +633,6 @@ class Guard:
             here = git_dirs(cwd, cwd) if cwd and name != "git" else []
             if here and not scratch(here):
                 self.block("git_dir", cwd)
-            if cwd and plugin_cache(cwd, cwd):
-                self.block("cache", cwd)
             prev = ""
             for w in words[:i] + argv[1:]:
                 skip = prev in EXCLUDES or w.text.startswith(("--exclude=", "--exclude-dir=", "--ignore="))
@@ -682,9 +718,9 @@ class Guard:
         return cwd
 
     def writes_git_dir(self, word, cwd, scratch_ok):
-        """The message key ("git_dir" or "cache") when a path word lands in a .git folder (by name, case, 8.3 name, a link, or a
-        glob) or in Claude Code's plugin folder; scratch_ok spares the agent's own scratch folder in .git. Words that are no
-        path (flags, plain text) resolve to neither."""
+        """The message key ("git_dir" or "protected") when a path word lands in the repo's .git folder (by name, case, 8.3 name, a
+        link, or a glob) or in IT's setup of a marked repo; scratch_ok spares the agent's own scratch folder in .git. Words that
+        are no path (flags, plain text) resolve to neither."""
         if not word or word.startswith("-"):
             return None
         cands = [word]
@@ -693,12 +729,13 @@ class Guard:
                 cands = glob.glob(word if os.path.isabs(word) else os.path.join(cwd or "", word)) or [word]
             except (OSError, ValueError, re.error):
                 return "git_dir"
+        homes = self.homes(cwd)
         for c in cands:
-            hits = git_dirs(c, cwd)
-            if hits and not (scratch_ok and scratch(hits)) or git_config_file(c, cwd):
+            if protected(c, cwd):
+                return "protected"
+            hits = [h for h in git_dirs(c, cwd) if itlib.marked(h[0]) or os.path.normcase(h[0]) in homes]
+            if hits and not (scratch_ok and scratch(hits)):
                 return "git_dir"
-            if plugin_cache(c, cwd):
-                return "cache"
         return None
 
     def inner(self, argv):
@@ -954,6 +991,12 @@ class Guard:
                 self.block("force", r)
             if not sep:
                 dst = src
+                # with push.default=upstream, `git push origin <b>` updates the branch <b> tracks, not <b> (measured: git 2.39)
+                b = re.sub(r"^(refs/)?heads/", "", src, flags=re.I)
+                for place in self.places(cwd):
+                    up = self.git_out(place, ["config", "--get", "branch.%s.merge" % b])
+                    if up and up != "refs/heads/" + b:
+                        self.block("push_mapped", b, b, b)
             d = re.sub(r"^(refs/)?heads/", "", dst, flags=re.I)  # git reads heads/main as refs/heads/main
             if d.casefold() in ("head", "@") or not BRANCH.match(d) or d.casefold().startswith(("refs/", "tags/", "remotes/")) \
                     or d.startswith("-") or "//" in d or d.endswith("/"):

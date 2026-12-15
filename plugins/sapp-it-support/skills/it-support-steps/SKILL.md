@@ -49,7 +49,7 @@ Script trợ giúp (gọi là `HELPER` dưới đây): `sh "${CLAUDE_PLUGIN_ROOT
 ## Gửi lên / tạo PR ("gửi lên", "tạo PR", "nộp")
 
 1. `git -C "<R>" status --porcelain=v1`: còn dòng nào thì làm "Lưu việc" trước. `B` rỗng hay bằng `M`: làm "Lưu việc" trước.
-2. `git -C "<R>" push -u origin "<B>" > "<T>/push.txt" 2>&1`. Lỗi: `HELPER push-error --root "<R>" --file "<T>/push.txt"`, trả câu `say:`.
+2. `git -C "<R>" push -u origin "<B>:<B>" > "<T>/push.txt" 2>&1`. Lỗi: `HELPER push-error --root "<R>" --file "<T>/push.txt"`, trả câu `say:`.
 3. `git -C "<R>" diff --name-only -z --no-renames "origin/<M>...HEAD" > "<T>/paths"`
 4. `HELPER prepare-pr --root "<R>" --paths "<T>/paths" --summary "<tóm tắt việc>" --body-out "<T>/body.md" --comment-out "<T>/comment.md"`
    → `normal` hay `dangerous`.

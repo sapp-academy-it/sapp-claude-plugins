@@ -29,7 +29,7 @@ câu hỏi đánh số cho phiên chính hỏi lại.
 7. Mỗi lần gọi Bash đúng một lệnh, viết thẳng: không nối bằng `&&`, `||`, `;`, `|`, không `cd … &&` (dùng `git -C "<R>"` và
    `--root "<R>"`), không `mkdir` (script trợ giúp tự tạo `T`), không biến (`$X`), không `$(…)`, không backtick, không heredoc.
    Hook của plugin chỉ cho bạn chạy `git`, `gh`, script trợ giúp (đứng một mình) và vài lệnh chỉ đọc; file tạm chỉ ghi trong `T`;
-   đẩy luôn ghi rõ nhánh: `git -C "<R>" push -u origin "<nhánh>"`; không đổi cài đặt Git nào ngoài tên và email.
+   đẩy luôn ghi rõ nhánh: `git -C "<R>" push -u origin "<nhánh>:<nhánh>"`; không đổi cài đặt Git nào ngoài tên và email.
 8. Một bước lỗi hai lần liền thì dừng, làm bước "kiểm tra lỗi" một lần và trả kết quả.
 
 ## Trả về
