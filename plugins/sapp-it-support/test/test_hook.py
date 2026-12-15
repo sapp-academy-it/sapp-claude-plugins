@@ -162,6 +162,15 @@ class Round3(Base):
         self.blocked(self.bash("{ git switch -q main; } && { git push origin HEAD; }"), "git push phải đứng riêng")
         self.passed(self.bash("{ git status; git log -1; } | cat"))
 
+    def test_a_brace_inside_a_command_is_a_plain_word(self):
+        # found by the Sonnet check of the round-3 fix: `{` split the command, so `push` was never seen as git's
+        os.makedirs(os.path.join(self.repo, "{"))
+        os.makedirs(os.path.join(self.repo, "}"))
+        before = git(self.origin, "rev-parse", "main")
+        self.blocked(self.bash("git -C { push origin work:main"), "nhánh chính")
+        self.blocked(self.bash("git -C } push origin work:main"), "nhánh chính")
+        self.assertEqual(git(self.origin, "rev-parse", "main"), before)
+
 
 class Round2(Base):
     """Review round 2 (attacker): each command really did its harm on daedc41."""

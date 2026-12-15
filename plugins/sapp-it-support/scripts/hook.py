@@ -825,8 +825,8 @@ class Parser:
                 if st["op"]:
                     st["redirects"].append((st["op"], w))
                     st["op"] = None
-                elif w.text in ("{", "}") and not w.quoted:
-                    end_seg()
+                elif w.text in ("{", "}") and not w.quoted and not st["words"]:
+                    end_seg()  # a group's braces count only where a command starts; elsewhere `{` is a plain word
                 else:
                     st["words"].append(w)
 
