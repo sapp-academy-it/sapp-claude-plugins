@@ -1,5 +1,6 @@
 ---
 issue: 18
+spec: kb/specs/2026-12-15-sc-session-name.md
 description: "sapp-session: nhắc người dùng đặt tên phiên Claude Code và gửi tên phiên vào telemetry của tổ chức để xem danh sách phiên có tên và số token mỗi phiên"
 type: story
 focus: P1
