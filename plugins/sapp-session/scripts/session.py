@@ -28,6 +28,8 @@ RETRY_AFTER = 600  # seconds before a failed title is tried again
 KEEP_DAYS = 30
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+# the only header names the state file may name: an admin can paste a bare token into logs_headers, and it parses as a name
+KNOWN_HEADERS = ("authorization", "x-axiom-dataset", "x-axiom-org-id", "x-api-key")
 # Axiom's API host and its regional edge hosts, as axiom.co/docs/reference/edge-deployments lists them
 AXIOM_HOSTS = ("api.axiom.co", "us-east-1.aws.edge.axiom.co", "eu-central-1.aws.edge.axiom.co")
 REMINDER = ("Phiên này chưa có tên. Đặt tên để SAPP thống kê theo phiên: gõ /rename <tên> (dòng lệnh) "
@@ -92,7 +94,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def failure(error):
     """The reason code of a failed request: timeout, tls or network (an HTTP status is told apart by the caller)."""
-    error = getattr(error, "reason", error)  # URLError wraps the cause
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason  # URLError wraps the cause; a raw ssl.SSLError has a `reason` of its own that is not one
     if isinstance(error, socket.timeout):
         return "timeout"
     return "tls" if isinstance(error, ssl.SSLError) else "network"
@@ -199,14 +202,17 @@ def main(mode, raw, env, now=time.time):
     raw_headers = env.get("CLAUDE_PLUGIN_OPTION_LOGS_HEADERS") or ""
     headers = parse_headers(raw_headers)
     # what the state file says about the headers: names only, never a value
-    info = {"headers_present": bool(headers), "header_names": sorted(k.lower() for k in headers)}
+    names = {k.lower() if k.lower() in KNOWN_HEADERS else "other" for k in headers}  # any other name could be a token
+    info = {"headers_present": bool(headers), "header_names": sorted(names)}
     skip = "no_title" if not title else "no_endpoint" if not url else None if endpoint_ok(url) else "endpoint_refused"
     digest = hashlib.sha256(title.encode("utf-8")).hexdigest()
 
     def due(state):
         if skip:  # a skip is written once: again only when the file says something else
             return any(state.get(k) != v for k, v in dict(info, reason=skip).items())
-        return state.get("sent") != digest and not (state.get("failed") == digest and now() < seconds(state.get("retry_at")))
+        if state.get("sent") == digest:
+            return state.get("reason") != "sent"  # a skip was recorded after the send: only the reason is stale
+        return not (state.get("failed") == digest and now() < seconds(state.get("retry_at")))
     if not due(state):
         return None
     os.makedirs(folder, exist_ok=True)
@@ -219,14 +225,17 @@ def main(mode, raw, env, now=time.time):
         if skip:
             state = load(path)
             state.update(info, reason=skip)
+        elif load(path).get("sent") == digest:
+            state = load(path)
+            state.update(info, reason="sent")  # nothing to send again
         else:
             why = post(url, headers, record(session_id, title, int(now() * 1e9)))
             state = load(path)
             if why is None:
                 state.update(info, sent=digest, reason="sent")
             else:
-                # a logs_headers that gives no valid header is the likelier cause than the answer it drew (a 401)
-                bad = raw_headers.strip() and not headers
+                # a logs_headers that gives no valid header is the likelier cause of a 4xx (a 401) than the answer itself
+                bad = raw_headers.strip() and not headers and why.startswith("http_4")
                 state.update(info, failed=digest, retry_at=now() + RETRY_AFTER, reason="bad_headers" if bad else why)
         save(path, state)
     finally:

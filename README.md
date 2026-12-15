@@ -133,7 +133,7 @@ Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, t�
 - Chưa đặt `logs_endpoint` thì plugin chỉ nhắc đặt tên, không gửi gì và không báo lỗi.
 - Sau khi tổ chức đổi cài đặt, phiên đầu tiên có thể mở trước khi plugin được cài lại hoặc nhận cấu hình mới; phiên mở sau đó mới gửi.
 
-**Đọc lý do khi không gửi được.** Plugin im lặng khi không gửi được, nên nó ghi lý do vào tệp trạng thái của từng phiên: `sapp-session-sapp/sessions/<mã phiên>.json` trong thư mục dữ liệu plugin của Claude Code (thường là `~/.claude/plugins/data/`; hook thấy thư mục này qua `CLAUDE_PLUGIN_DATA`). Mã phiên là `session_id` của phiên. Tệp có `reason` (mã lý do), `headers_present` (`true` khi `logs_headers` có ít nhất một header đọc được) và `header_names` (chỉ tên header, viết thường, ví dụ `authorization`, `x-axiom-dataset`). Tệp không bao giờ chứa giá trị header, token hay đường dẫn của endpoint.
+**Đọc lý do khi không gửi được.** Plugin im lặng khi không gửi được, nên nó ghi lý do vào tệp trạng thái của từng phiên: `sapp-session-sapp/sessions/<mã phiên>.json` trong thư mục dữ liệu plugin của Claude Code (thường là `~/.claude/plugins/data/`; hook thấy thư mục này qua `CLAUDE_PLUGIN_DATA`). Mã phiên là `session_id` của phiên. Tệp có `reason` (mã lý do), `headers_present` (`true` khi `logs_headers` có ít nhất một header đọc được) và `header_names` (chỉ tên header, viết thường: `authorization`, `x-axiom-dataset`, `x-axiom-org-id`, `x-api-key`; tên khác chỉ hiện là `other`, vì một token dán nhầm vào chỗ tên cũng là một tên). Tệp không bao giờ chứa giá trị header, token hay đường dẫn của endpoint.
 
 | `reason` | Nghĩa là | Cần sửa gì |
 | :--- | :--- | :--- |

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
@@ -277,7 +278,7 @@ class Send(Case):
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""), url)
         self.assertEqual((self.ep.connects, self.ep.requests), ([], []))
         self.assertEqual(os.listdir(os.path.join(self.tmp, "sessions")), [SID + ".json"])  # only the reason is written
-        self.assertIn(self.state()["reason"], ("no_endpoint", "endpoint_refused"))
+        self.assertEqual(self.state()["reason"], "endpoint_refused")  # the last url of the loop
 
     def test_axiom_api_and_edge_endpoints_are_accepted(self):
         # the hosts of axiom.co/docs/reference/edge-deployments
@@ -474,6 +475,36 @@ class Reason(Case):
             self.assertEqual(self.state()["reason"], "no_title")
             os.remove(os.path.join(self.tmp, "sessions", SID + ".json"))
         self.assertEqual(self.ep.requests, [])
+
+    def test_a_raw_ssl_error_is_tls_and_a_wrapped_one_too(self):
+        err = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        err.reason = "CERTIFICATE_VERIFY_FAILED"  # what OpenSSL sets: a string of its own, not a wrapped cause
+        self.assertEqual((session.failure(err), session.failure(urllib.error.URLError(err))), ("tls", "tls"))
+        self.assertEqual((session.failure(socket.timeout()), session.failure(urllib.error.URLError(OSError()))),
+                         ("timeout", "network"))
+
+    def test_a_token_in_a_header_name_is_not_recorded(self):
+        for raw in (self.MARK + "==", self.MARK + "=", "Authorization=x," + self.MARK + "=y"):
+            self.hook("send", fixture("prompt-titled"), env=dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_HEADERS=raw))
+            with open(os.path.join(self.tmp, "sessions", SID + ".json"), "rb") as f:
+                self.assertNotIn(self.MARK.lower().encode(), f.read().lower(), raw)
+            self.assertIn("other", self.state()["header_names"])
+            os.remove(os.path.join(self.tmp, "sessions", SID + ".json"))
+
+    def test_junk_headers_do_not_hide_a_network_failure(self):
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        self.route("http://127.0.0.1:%d" % port)
+        self.assertEqual(self.reason(env=dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_HEADERS="Bearer x")), "network")
+
+    def test_the_reason_goes_back_to_sent_when_the_endpoint_comes_back(self):
+        self.assertEqual(self.reason(), "sent")
+        self.assertEqual(self.reason(env=dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT="")), "no_endpoint")
+        self.assertEqual(self.reason(), "sent")
+        self.assertEqual(len(self.ep.requests), 1)  # not sent a second time
+        self.assertEqual(self.state()["sent"], TITLE_SHA256)
 
     def test_success_is_sent_and_names_the_headers(self):
         self.assertEqual(self.reason(), "sent")
