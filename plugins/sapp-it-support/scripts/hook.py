@@ -375,7 +375,7 @@ def nul_list(out):
 class Guard:
     def __init__(self, home=None, agent=False):
         self.home, self.agent, self.lang, self.roots, self.seen_strict = home, agent, "vi", {}, False
-        self.alone = True  # the call is one simple command at every nesting level
+        self.alone, self.helper = True, None  # alone: the call is one simple command at every nesting level
         self.chdir, self.last = None, None
 
     def say(self, key, *args):
@@ -585,7 +585,8 @@ class Guard:
             raise Unclear(head.text)
         name = os.path.basename(head.text.replace("\\", "/")).casefold()
         name = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", name)
-        helper = self.launcher(name, argv, cwd)
+        # no VAR=… and no wrapper (env, nohup…) before it: BASH_ENV, PYTHONPATH and the like change what the helper runs
+        helper = self.helper = self.launcher(name, argv, cwd) if argv[0] is words[0] else None
         if self.agent and name not in AGENT_HEADS and not helper and \
                 not (name == "claude" and [w.text for w in argv[1:]] == ["--version"]):
             self.block("agent", " ".join(w.text for w in argv)[:120])
@@ -751,15 +752,15 @@ class Guard:
         word naming the script, or None. Layer 1 trusts the copy next to itself; layer 2 only the copy Claude Code installed from
         marketplace sapp, never one next to itself in the repo."""
         texts = [w.text for w in argv]
-        if any(w.dynamic for w in argv):
+        if any(w.dynamic for w in argv) or not self.alone:  # alone: no earlier command of the call can set or swap anything
             return None
 
         def at(p, f):
             if not (cwd or os.path.isabs(p)):
                 return False
             full = p if os.path.isabs(p) else os.path.join(cwd, p)
-            if STRICT_UNKNOWN_DIR:  # alone: no earlier command of the call can swap the files after this check
-                return self.alone and installed(full, f)
+            if STRICT_UNKNOWN_DIR:
+                return installed(full, f)
             return os.path.realpath(full) == os.path.realpath(os.path.join(HERE, f))
         if name in ("sh", "bash") and len(texts) >= 3 and at(texts[1], "py.sh") and texts[2] == "helper.py":
             return argv[1]
@@ -771,7 +772,7 @@ class Guard:
         return None
 
     def run_shell(self, name, argv, cwd, depth):
-        if self.launcher(name, argv, cwd):
+        if self.helper:
             return
         texts = [w.text for w in argv[1:]]
         if name in ("pwsh", "powershell", "cmd") and not any(t.casefold() in ("-c", "-command") for t in texts):
@@ -800,7 +801,7 @@ class Guard:
         raise Unclear(name)  # a shell with no command or file reads stdin
 
     def interpreter(self, argv, cwd):
-        if self.launcher(os.path.basename(argv[0].text).casefold(), argv, cwd):
+        if self.helper:
             return
         texts = [w.text for w in argv[1:]]
         code, j, label = None, 0, argv[0].text

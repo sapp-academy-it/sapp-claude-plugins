@@ -1064,6 +1064,18 @@ class Layer2Helper(HookCase):
             self.blocked(cmd, agent="it-support", says="agent it-support chỉ chạy")
         self.allowed(self.runs(self.ver) + " > %s/info.txt 2>&1" % T, agent="it-support")
 
+    def test_nothing_may_set_the_helpers_environment_in_either_layer(self):
+        from unittest import mock
+        for strict, s in ((True, os.path.join(self.ver, "scripts")), (False, support.SCRIPTS)):
+            sh, py = "sh %s/py.sh helper.py info --root %s" % (s, self.repo), "python3 %s/helper.py info --root ." % s
+            with mock.patch.object(hook, "STRICT_UNKNOWN_DIR", strict):
+                for cmd in ("BASH_ENV=evil.sh " + sh.replace("sh ", "bash ", 1), "ENV=evil.sh " + sh, "PYTHONPATH=evil " + py,
+                            "env PYTHONPATH=evil " + py, "env -i " + sh, "nohup " + sh, "command " + sh,
+                            "export BASH_ENV=evil.sh; " + sh.replace("sh ", "bash ", 1), "ls && " + sh):
+                    self.blocked(cmd, agent="it-support", says="agent it-support chỉ chạy")
+                self.allowed(sh, agent="it-support")
+                self.allowed(py, agent="it-support")
+
     def test_another_config_dir_moves_the_trust(self):
         from unittest import mock
         with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "other-config")):

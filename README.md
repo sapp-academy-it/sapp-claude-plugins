@@ -77,7 +77,7 @@ Giới hạn:
 - Lệnh không có chữ git, gh, curl hay wget đi qua bộ lọc đầu (`$G push origin main`, `rg --pre ./x.sh foo`), và `http PUT …` của httpie tới GitHub không bị chặn: hook riêng của repo và review trên GitHub là lưới sau.
 - `git merge main` (hay `origin/main`) trên nhánh làm việc được phép: nó chỉ đổi nhánh làm việc trên máy, không đụng nhánh chính.
 - `gh … -R <repo>` gọi từ một thư mục khác không được xét như repo đó.
-- Một symlink tạo ra rồi dùng ngay trong cùng một lệnh (ví dụ trong một repo vừa clone) không được hook lần theo: ghi qua nó vào `.git` hay vào thư mục cài plugin không bị thấy. Vì vậy lớp 2 chỉ chạy script trợ giúp khi lệnh gọi nó đứng một mình. Ghi vào thư mục cài plugin chỉ bị chặn ở lệnh hook có xét (mọi lệnh của agent `it-support`, lệnh của phiên chính có nhắc git hay gh).
+- Một symlink tạo ra rồi dùng ngay trong cùng một lệnh (ví dụ trong một repo vừa clone) không được hook lần theo: ghi qua nó vào `.git` hay vào thư mục cài plugin không bị thấy. Vì vậy script trợ giúp chỉ được tin khi lệnh gọi nó đứng một mình, không có biến môi trường (`BASH_ENV=…`, `PYTHONPATH=…`) hay lệnh bọc (`env`, `nohup`) phía trước. Ghi vào thư mục cài plugin chỉ bị chặn ở lệnh hook có xét (mọi lệnh của agent `it-support`, lệnh của phiên chính có nhắc git hay gh).
 - Phần chặn lưu secret xét file trên máy; nội dung đến từ commit hay bản vá khác (`git am`, `cherry-pick`, `merge`) không được quét.
 
 Hợp đồng giữa plugin và bộ cài của IT (file dấu, vùng cần IT duyệt): [`plugins/sapp-it-support/references/contract.md`](plugins/sapp-it-support/references/contract.md).
