@@ -55,8 +55,11 @@ Khoá nào không đo được thì vắng, không đoán.
 ### Khi nào gửi (thiết kế)
 
 - `SessionEnd`: hook trả về ngay, tách một tiến trình nền độc lập (phiên tiến trình mới) tự đo và gửi (`trigger` = `end`): tài liệu hooks cho `SessionEnd` thời hạn mặc định 1,5 giây và khuyên "start a fully detached process from the hook" cho việc phải sống lâu hơn phiên.
-- `Stop` (chạy nền, `async`): gửi khi đã ≥ 30 phút kể từ lần gửi số liệu trước của phiên (hoặc chưa gửi lần nào và phiên đã ≥ 30 phút); kiểm bằng tệp trạng thái, không đọc transcript khi chưa tới hạn.
+- `Stop` (chạy nền, `async`): gửi ở Stop đầu tiên của phiên, sau đó khi đã ≥ 30 phút kể từ lần gửi thành công trước; kiểm bằng tệp trạng thái, không đọc transcript khi chưa tới hạn. Gửi ngay ở Stop đầu để một phiên đóng đột ngột (không có `SessionEnd`) vẫn có bản ghi; transcript lúc đó còn nhỏ nên rẻ.
 - Lỗi gửi: thử lại ở lần kích hoạt sau, sớm nhất 10 phút; `SessionEnd` luôn thử một lần.
+- Lý do riêng của bản ghi số liệu: `context_reason`, thêm mã `no_transcript` (hook không chỉ tới `<session_id>.jsonl` đọc được).
+- Xem trước tại máy (coordinator yêu cầu khi duyệt): `session.py dry-run <transcript.jsonl>` in các thuộc tính một bản ghi lúc kết thúc phiên sẽ mang, không mạng, không ghi gì.
+- README: mục này nằm ở `plugins/sapp-session/README.md` (README gốc ngoài phạm vi brief).
 - Hook nền không in gì: tài liệu nói đầu ra của hook `async` tới Claude ở lượt sau, nên in bất cứ gì là tốn token.
 - Tắt: tuỳ chọn plugin `context_metrics` (mặc định bật); `false` thì không đọc transcript, không gửi.
 
@@ -87,5 +90,5 @@ Khoá nào không đo được thì vắng, không đoán.
 
 ## Cần làm rõ
 
-1. **Hình dòng nén ngữ cảnh và MCP chưa có mẫu thật.** Trong pod này `claude -p` chưa đăng nhập và phiên chưa nén, không có máy chủ MCP; fixture thật có: phiên chính (Skill, Bash, Read, Write, phụ lục, danh sách skill/công cụ) và một subagent. Đề xuất: coordinator gửi một transcript thật có nén và có MCP (tôi thay mọi chữ bằng chữ giả trước khi đưa vào repo); nếu không có, `compactions`, `ctx.compact_summary.*` và `mcp_*` đo theo hình tài liệu nêu và README ghi "chưa đo trên transcript thật". Lý do: brief không nhận parser chỉ test trên hình tự giả định.
-2. **Phiên bản.** Đề xuất minor 0.2.0 (thêm luồng dữ liệu và tuỳ chọn mới), không phải patch.
+1. **(Đã trả lời: không có transcript thật rời máy; đo theo hình đã biết, README ghi chưa đo; coordinator chạy dry-run trên máy mình khi hậu kiểm.)** **Hình dòng nén ngữ cảnh và MCP chưa có mẫu thật.** Trong pod này `claude -p` chưa đăng nhập và phiên chưa nén, không có máy chủ MCP; fixture thật có: phiên chính (Skill, Bash, Read, Write, phụ lục, danh sách skill/công cụ) và một subagent. Đề xuất: coordinator gửi một transcript thật có nén và có MCP (tôi thay mọi chữ bằng chữ giả trước khi đưa vào repo); nếu không có, `compactions`, `ctx.compact_summary.*` và `mcp_*` đo theo hình tài liệu nêu và README ghi "chưa đo trên transcript thật". Lý do: brief không nhận parser chỉ test trên hình tự giả định.
+2. **(Đã trả lời: 0.2.0.)** **Phiên bản.** Đề xuất minor 0.2.0 (thêm luồng dữ liệu và tuỳ chọn mới), không phải patch.

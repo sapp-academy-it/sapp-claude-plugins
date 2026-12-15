@@ -1,0 +1,462 @@
+"""The context record (session.py `context`, `measure`, `dry-run`) on a real Claude Code 2.1.290 transcript with its text replaced
+(fixtures/transcript, fixtures/README.md), against the same local stand-in for Axiom as test_session."""
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import test_session
+from test_session import ENDPOINT, PY_SH, SCRIPTS, Case, Endpoint, session
+
+SID = "5e5510a0-0c7a-4e11-8c0d-0000000000f1"
+TRANSCRIPTS = os.path.join(test_session.FIX, "transcript")
+MARK = "zzleakzz"
+# the fixture measured; the token and request numbers were counted again with grep and jq over the fixture (PR body)
+FIXTURE = {
+    "session.id": SID, "requests": 33, "turns": 2, "compactions": 0, "subagents": 1, "duration_s": 389,
+    "input_tokens": 88, "output_tokens": 31135, "cache_read_tokens": 2318360, "cache_creation_tokens": 134545,
+    "max_context_tokens": 123863, "first_context_tokens": 40527,
+    "model.claude-opus-5-5.requests": 31, "model.claude-opus-5-5.output_tokens": 31133,
+    "model.claude-haiku-4-5-20251001.requests": 2, "model.claude-haiku-4-5-20251001.output_tokens": 2,
+    "ratio_source": "session_fit", "chars_per_token": 2.2,
+    "ctx.tool_read.chars": 23016, "ctx.tool_read.tokens": 10461, "ctx.tool_bash.chars": 61448, "ctx.tool_bash.tokens": 27930,
+    "ctx.tool_search.chars": 0, "ctx.tool_search.tokens": 0, "ctx.tool_web.chars": 0, "ctx.tool_web.tokens": 0,
+    "ctx.tool_mcp.chars": 0, "ctx.tool_mcp.tokens": 0, "ctx.tool_other.chars": 2848, "ctx.tool_other.tokens": 1294,
+    "ctx.user_prompt.chars": 7986, "ctx.user_prompt.tokens": 3629, "ctx.claude_text.chars": 28399,
+    "ctx.claude_text.tokens": 12908, "ctx.attachment.chars": 54175, "ctx.attachment.tokens": 24624,
+    "ctx.skill.chars": 22896, "ctx.skill.tokens": 10407, "ctx.compact_summary.chars": 0, "ctx.compact_summary.tokens": 0,
+    "mcp_tools": 0, "mcp_servers": 0, "skills_listed": 36, "skills_loaded": 2, "big_reads": 0, "big_bash": 2, "big_mcp": 0,
+    "rereads": 1, "cache_breaks": 0, "unknown_lines": 0}
+
+
+def setUpModule():
+    test_session.setUpModule()
+
+
+def tearDownModule():
+    test_session.tearDownModule()
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
+
+
+MAIN = read_lines(os.path.join(TRANSCRIPTS, SID + ".jsonl"))
+
+
+def first(pred):
+    return copy.deepcopy(next(d for d in MAIN if pred(d)))
+
+
+def tool_use(name, args, tool_id, msg_id, model="claude-opus-5-5", usage=None):
+    """A real assistant tool_use line with its call, message id and usage replaced."""
+    d = first(lambda d: d["type"] == "assistant" and d["message"]["content"][0]["type"] == "tool_use")
+    d["message"].update(id=msg_id, model=model, content=[{"type": "tool_use", "id": tool_id, "name": name, "input": args}])
+    if usage:
+        d["message"]["usage"].update(usage)
+    return d
+
+
+def tool_result(tool_id, text):
+    d = first(lambda d: d["type"] == "user" and isinstance(d["message"]["content"], list)
+              and d["message"]["content"][0]["type"] == "tool_result")
+    d["message"]["content"] = [{"type": "tool_result", "tool_use_id": tool_id, "content": text}]
+    d["toolUseResult"] = {"stdout": text}
+    return d
+
+
+def prompt(text):
+    d = first(lambda d: d.get("promptSource") == "typed")
+    d["message"]["content"] = text
+    return d
+
+
+def write(folder, lines, session_id=SID, subagents=()):
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, session_id + ".jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines((x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)) + "\n" for x in lines)
+    for i, sub in enumerate(subagents):
+        os.makedirs(os.path.join(folder, session_id, "subagents"), exist_ok=True)
+        with open(os.path.join(folder, session_id, "subagents", "agent-%d.jsonl" % i), "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(x) + "\n" for x in sub)
+    return path
+
+
+def sent_attrs(body):
+    log = body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+    out = {}
+    for a in log["attributes"]:
+        v = a["value"]
+        out[a["key"]] = int(v["intValue"]) if "intValue" in v else v.get("doubleValue", v.get("stringValue"))
+    return out
+
+
+class ContextCase(Case):
+    def setUp(self):
+        super().setUp()
+        self.transcript = os.path.join(TRANSCRIPTS, SID + ".jsonl")
+
+    def state(self, session_id=SID):
+        return super().state(session_id)
+
+    def data(self, event="Stop", **kw):
+        return dict({"session_id": SID, "transcript_path": self.transcript, "cwd": "/home/staff-an/du-an",
+                     "hook_event_name": event}, **kw)
+
+    def run_ctx(self, event="Stop", now=time.time, env=None, **kw):
+        """The hook's work as it runs in the background (`context-run`: what a Stop does in place and SessionEnd's child does)."""
+        return session.main("context-run", json.dumps(self.data(event, **kw)), self.env if env is None else env, now)
+
+    def records(self):
+        return [sent_attrs(b) for b in self.sent()]
+
+
+class Measure(unittest.TestCase):
+    def test_the_real_transcript_and_its_subagent(self):
+        self.assertEqual(session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID), FIXTURE)
+
+    def test_split_lines_of_one_answer_count_once(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        a = tool_use("Bash", {"command": "ls"}, "toolu_a", "msg_1", usage={"input_tokens": 5, "output_tokens": 7,
+                                                                           "cache_read_input_tokens": 0,
+                                                                           "cache_creation_input_tokens": 0})
+        b = copy.deepcopy(a)
+        b["message"]["content"] = [{"type": "text", "text": "abc"}]
+        got = session.measure(write(tmp, [a, b, tool_result("toolu_a", "x" * 10)]), SID)
+        self.assertEqual((got["requests"], got["output_tokens"], got["input_tokens"], got["ctx.tool_bash.chars"]),
+                         (1, 7, 5, 10))
+
+    def test_thresholds_tool_kinds_rereads_cache_breaks_and_mcp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        big = {"input_tokens": 100001, "output_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        small = dict(big, input_tokens=1)
+        delta = first(lambda d: d.get("attachment", {}).get("type") == "deferred_tools_delta")
+        delta["attachment"]["addedNames"] = ["mcp__drive__search", "mcp__drive__get", "mcp__mail__send", "WebFetch"]
+        removed = copy.deepcopy(delta)
+        removed["attachment"].update(addedNames=[], removedNames=["mcp__drive__get"])
+        lines = [delta, removed,
+                 tool_use("Read", {"file_path": "/a"}, "t1", "m1", usage=big), tool_result("t1", "r" * 20001),
+                 tool_use("Read", {"file_path": "/a"}, "t2", "m2", usage=small), tool_result("t2", "r" * 20000),
+                 tool_use("Bash", {"command": "x"}, "t3", "m3", usage=small), tool_result("t3", "b" * 10001),
+                 tool_use("mcp__drive__search", {}, "t4", "m4", usage=small), tool_result("t4", [{"type": "text", "text": "m" * 10001}]),
+                 tool_use("Grep", {}, "t5", "m5", usage=small), tool_result("t5", "g" * 3),
+                 tool_use("WebSearch", {}, "t6", "m6", usage=small), tool_result("t6", "w" * 4),
+                 tool_use("Edit", {}, "t7", "m7", usage=small), tool_result("t7", "e" * 5),
+                 tool_use("Read", {"file_path": "/img"}, "t8", "m8", usage=small),
+                 tool_result("t8", [{"type": "image", "source": {"type": "base64", "data": "i" * 5000}}])]
+        got = session.measure(write(tmp, lines), SID)
+        self.assertEqual({k: got[k] for k in ("big_reads", "big_bash", "big_mcp", "rereads", "cache_breaks", "mcp_tools",
+                                              "mcp_servers", "ctx.tool_read.chars", "ctx.tool_bash.chars",
+                                              "ctx.tool_mcp.chars", "ctx.tool_search.chars", "ctx.tool_web.chars",
+                                              "ctx.tool_other.chars", "requests")},
+                         {"big_reads": 1, "big_bash": 1, "big_mcp": 1, "rereads": 1, "cache_breaks": 1, "mcp_tools": 2,
+                          "mcp_servers": 2, "ctx.tool_read.chars": 40001, "ctx.tool_bash.chars": 10001,
+                          "ctx.tool_mcp.chars": 10005, "ctx.tool_search.chars": 3, "ctx.tool_web.chars": 4,
+                          "ctx.tool_other.chars": 5, "requests": 8})
+
+    def test_what_cannot_be_measured_is_absent(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        got = session.measure(write(tmp, [prompt("hi")]), SID)
+        for key in ("mcp_tools", "mcp_servers", "skills_listed", "max_context_tokens", "first_context_tokens", "duration_s",
+                    "truncated"):
+            self.assertNotIn(key, got)
+        self.assertEqual((got["requests"], got["turns"], got["ratio_source"], got["chars_per_token"]), (0, 1, "fixed_4", 4.0))
+
+    def test_compaction_as_claude_code_writes_it(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        boundary = first(lambda d: d["type"] == "system")
+        boundary["subtype"] = "compact_boundary"
+        summary = prompt("s" * 300)
+        summary["isCompactSummary"] = True
+        got = session.measure(write(tmp, [prompt("a"), boundary, summary]), SID)
+        self.assertEqual((got["compactions"], got["ctx.compact_summary.chars"], got["turns"], got["ctx.user_prompt.chars"]),
+                         (1, 300, 1, 1))
+
+    def test_malformed_lines_are_counted_and_the_rest_measured(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        odd_usage = tool_use("Bash", {}, "t9", "m9")
+        odd_usage["message"]["usage"] = "lots"
+        lines = ["{broken", "[]", "null", '"x"', json.dumps({"type": "brand-new-line"}),
+                 json.dumps({"type": "user", "message": {"content": 5}}),
+                 json.dumps({"type": "assistant", "message": "nope"}),
+                 json.dumps({"type": "user", "timestamp": "not a time", "message": {"content": [{"type": "tool_result",
+                                                                                                 "tool_use_id": ["x"]}]}}),
+                 "[" * 5000, odd_usage, "x" * 10001, prompt("ok")]
+        with mock.patch.object(session, "LINE_LIMIT", 10000):  # the real-shaped lines here are under 2,000 bytes
+            got = session.measure(write(tmp, lines), SID)
+        # broken, [], null, "x", brand-new-line, a line nested too deep, a line over LINE_LIMIT
+        self.assertEqual((got["unknown_lines"], got["turns"], got["requests"]), (7, 1, 0))
+
+    def test_a_transcript_over_the_read_limit_is_marked_truncated(self):
+        with mock.patch.object(session, "READ_LIMIT", 100000):
+            got = session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID)
+        self.assertEqual(got["truncated"], 1)
+        self.assertLess(got["requests"], FIXTURE["requests"])
+
+    def test_only_the_sessions_own_transcript_is_read(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = write(tmp, [prompt("hi")])
+        os.mkfifo(os.path.join(tmp, "other.jsonl"))
+        for bad in (os.path.join(tmp, "other.jsonl"), tmp, os.path.join(tmp, "missing", SID + ".jsonl"), None, 5,
+                    os.path.join(tmp, SID + ".json")):
+            self.assertIsNone(session.measure(bad, SID), bad)
+        self.assertIsNone(session.measure(path, "another-session"))
+
+    def test_odd_model_ids_are_other(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lines = [tool_use("Bash", {}, "t%d" % i, "m%d" % i, model=m)
+                 for i, m in enumerate(("claude-%s/../x" % MARK, "Claude-Opus", None, "x" * 200, "claude-sonnet-5-5"))]
+        lines.append(tool_use("Bash", {}, "t9", "m9", model="<synthetic>"))
+        got = session.measure(write(tmp, lines), SID)
+        self.assertEqual(sorted(k for k in got if k.startswith("model.")),
+                         ["model.claude-sonnet-5-5.output_tokens", "model.claude-sonnet-5-5.requests",
+                          "model.other.output_tokens", "model.other.requests"])
+        self.assertEqual((got["model.other.requests"], got["requests"]), (4, 5))
+
+
+class NoLeak(ContextCase):
+    def test_no_text_from_the_transcript_reaches_a_record_or_a_file(self):
+        """Markers in every text a session holds: prompt, tool input and output, file path, MCP server and tool, skill name,
+        session title, transcript folder, model id. None leaves in a record (title record aside) or lands in a plugin file."""
+        m = MARK
+        folder = os.path.join(self.tmp, "projects", "-home-%s-du-an" % m)
+        skill_call = tool_use("Skill", {"skill": "%s-skill" % m}, "ts", "ms")
+        skill_body = first(lambda d: d.get("isMeta") and d.get("sourceToolUseID"))
+        skill_body.update(sourceToolUseID="ts")
+        skill_body["message"]["content"] = [{"type": "text", "text": "Base directory for this skill: /%s" % m}]
+        listing = first(lambda d: d.get("attachment", {}).get("type") == "skill_listing")
+        listing["attachment"].update(names=["%s-skill" % m], content="- %s-skill: does %s" % (m, m))
+        delta = first(lambda d: d.get("attachment", {}).get("type") == "deferred_tools_delta")
+        delta["attachment"]["addedNames"] = ["mcp__%s__%s" % (m, m)]
+        lines = [prompt("gửi /home/%s/bao-cao.xlsx cho %s@example.invalid" % (m, m)), listing, delta,
+                 {"type": "custom-title", "customTitle": m, "sessionId": SID},
+                 {"type": "summary", "summary": m}, {"type": "%s-type" % m, "x": m},
+                 tool_use("Read", {"file_path": "/home/%s/a.txt" % m}, "t1", "m1"), tool_result("t1", "%s content" % m),
+                 tool_use("Bash", {"command": "cat %s" % m}, "t2", "m2", model="claude-%s" % m.upper()),
+                 tool_result("t2", "%s out" % m),
+                 tool_use("mcp__%s__%s" % (m, m), {"q": m}, "t3", "m3"), tool_result("t3", [{"type": "text", "text": m}]),
+                 skill_call, tool_result("ts", "Launching skill: %s-skill" % m), skill_body]
+        sub = [tool_use("WebFetch", {"url": "https://%s.example" % m}, "u1", "s1"), tool_result("u1", m)]
+        self.transcript = write(folder, lines, subagents=[sub])
+        env = dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_HEADERS="Authorization=Bearer%20org-token,X-Axiom-Dataset=claude-logs")
+        self.run_ctx("Stop", session_title=m, prompt=m, last_assistant_message=m, env=env)
+        self.run_ctx("SessionEnd", session_title=m, reason="other", env=env)
+        p = self.run_sh("context", self.data("Stop", session_title=m))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        bodies = [r["body"] for r in self.ep.requests]
+        self.assertEqual(len(bodies), 2)
+        rec = sent_attrs(json.loads(bodies[1]))
+        self.assertEqual((rec["mcp_servers"], rec["skills_loaded"], rec["skills_listed"], rec["subagents"], rec["seq"],
+                          rec["model.other.requests"]), (1, 1, 36, 1, 2, 1))
+        for body in bodies:
+            self.assertNotIn(m.encode(), body.lower())
+        written = [os.path.join(r, n) for r, _, names in os.walk(os.path.join(self.tmp, "sessions")) for n in names]
+        self.assertTrue(written)
+        for path in written:
+            with open(path, "rb") as f:
+                self.assertNotIn(m.encode(), f.read().lower(), path)
+        # every value sent is a number, the session id or one of the fixed words
+        for key, value in rec.items():
+            self.assertTrue(isinstance(value, (int, float)) or value in (SID, "end", "stop", "session_fit", "fixed_4",
+                                                                         "sapp.session_context"), (key, value))
+
+
+class Send(ContextCase):
+    def test_stop_sends_the_first_record_then_at_most_every_30_minutes(self):
+        t0 = 1765800000.0
+        self.run_ctx(now=lambda: t0)
+        self.run_ctx(now=lambda: t0 + 60)
+        self.run_ctx(now=lambda: t0 + 1799)
+        self.run_ctx(now=lambda: t0 + 1801)
+        self.run_ctx("SessionEnd", now=lambda: t0 + 1802)
+        got = [(r["seq"], r["trigger"], r["session.id"]) for r in self.records()]
+        self.assertEqual(got, [(1, "stop", SID), (2, "stop", SID), (3, "end", SID)])
+        self.assertEqual(self.records()[0], dict(FIXTURE, seq=1, trigger="stop", **{"event.name": "sapp.session_context"}))
+        self.assertEqual(self.ep.connects, ["api.axiom.co:443"] * 3)
+        self.assertEqual(self.ep.requests[0]["headers"]["Authorization"], "Bearer org-token")
+        self.assertEqual((self.state()["context_seq"], self.state()["context_reason"]), (3, "sent"))
+
+    def test_an_untitled_session_sends_its_record_and_the_title_state_is_kept(self):
+        self.hook("send", dict(test_session.fixture("prompt-titled"), session_id=SID))
+        self.run_ctx()
+        self.assertEqual([b["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["body"]["stringValue"] for b in self.sent()],
+                         ["sapp.session_title", "sapp.session_context"])
+        state = self.state()
+        self.assertEqual((state["reason"], state["sent"], state["context_reason"]),
+                         ("sent", test_session.TITLE_SHA256, "sent"))
+        self.ep.requests.clear()
+        self.run_ctx("SessionEnd")  # no title anywhere in this input: the record still goes
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_a_failed_send_waits_ten_minutes_at_a_stop_but_not_at_session_end(self):
+        bad = Endpoint(status=503)
+        self.addCleanup(bad.close)
+        self.route(bad)
+        t0 = 1765800000.0
+        self.run_ctx(now=lambda: t0)
+        self.assertEqual(self.state()["context_reason"], "http_503")
+        self.route(self.ep)
+        self.run_ctx(now=lambda: t0 + 599)
+        self.assertEqual(self.ep.requests, [])
+        self.run_ctx(now=lambda: t0 + 601)
+        self.run_ctx("SessionEnd", now=lambda: t0 + 602)
+        self.assertEqual([r["seq"] for r in self.records()], [1, 2])
+
+    def test_reasons(self):
+        cases = [({"CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT": ""}, {}, "no_endpoint"),
+                 ({"CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT": "https://evil.example/v1/logs"}, {}, "endpoint_refused"),
+                 ({}, {"transcript_path": "/elsewhere/x.jsonl"}, "no_transcript"),
+                 ({"CLAUDE_PLUGIN_OPTION_LOGS_HEADERS": "junk"}, {}, "bad_headers")]
+        bad = Endpoint(status=401)
+        self.addCleanup(bad.close)
+        self.route(bad)
+        for env, extra, reason in cases:
+            shutil.rmtree(os.path.join(self.tmp, "sessions"), True)
+            self.run_ctx("SessionEnd", env=dict(self.env, **env), **extra)
+            self.assertEqual(self.state()["context_reason"], reason)
+            self.assertNotIn("reason", self.state())  # the title's reason is its own
+        self.assertEqual(len(bad.requests), 1)  # only bad_headers reached a server
+        self.assertEqual(bad.connects, ["api.axiom.co:443"])
+
+    def test_a_skip_is_written_once_and_py_sh_then_starts_no_python(self):
+        env = dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT="")
+        self.run_ctx(env=env)
+        before = os.stat(os.path.join(self.tmp, "sessions", SID + ".json")).st_mtime_ns
+        time.sleep(0.01)
+        self.run_ctx(env=env)
+        self.assertEqual(os.stat(os.path.join(self.tmp, "sessions", SID + ".json")).st_mtime_ns, before)
+        bin_dir = os.path.join(self.tmp, "bin")
+        os.makedirs(bin_dir)
+        for tool in ("cat", "dirname", "sed", "grep", "touch"):
+            os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
+        probe = os.path.join(self.tmp, "probe")
+        with open(os.path.join(bin_dir, "python3"), "w") as f:
+            f.write('#!/bin/sh\ntouch "%s"\nexit 1\n' % probe)
+        os.chmod(os.path.join(bin_dir, "python3"), 0o755)
+        self.run_sh("context", self.data(), env=env, path=bin_dir)
+        self.assertFalse(os.path.exists(probe))
+
+    def test_turned_off_reads_and_sends_nothing(self):
+        for value in ("false", "False", "0", "off"):
+            env = dict(self.env, CLAUDE_PLUGIN_OPTION_CONTEXT_METRICS=value)
+            with mock.patch.object(session, "measure", side_effect=AssertionError("read")):
+                self.run_ctx("SessionEnd", env=env)
+            p = self.run_sh("context", self.data("SessionEnd"), env=env)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        time.sleep(1)  # a detached child, if one had started, would have sent by now
+        self.assertEqual(self.ep.requests, [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "sessions")))
+        self.run_ctx("SessionEnd", env=dict(self.env, CLAUDE_PLUGIN_OPTION_CONTEXT_METRICS="true"))
+        self.assertEqual(len(self.ep.requests), 1)
+
+    def test_other_events_do_nothing(self):
+        for event in ("UserPromptSubmit", "SessionStart", "SubagentStop", None):
+            self.run_ctx(event)
+        self.assertEqual(self.ep.requests, [])
+
+    def test_session_end_returns_at_once_and_the_detached_process_sends(self):
+        slow = Endpoint(delay=1.6)  # longer than the hook may take, shorter than a send step may wait
+        self.addCleanup(slow.close)
+        self.route(slow)
+        start = time.time()
+        p = self.run_sh("context", self.data("SessionEnd", reason="prompt_input_exit"))
+        took = time.time() - start
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        self.assertLess(took, 1.5)  # Claude Code's default SessionEnd hook timeout
+        deadline = time.time() + 15
+        while not slow.requests and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertEqual([sent_attrs(json.loads(r["body"]))["trigger"] for r in slow.requests], ["end"])
+        while time.time() < deadline and session.load(os.path.join(self.tmp, "sessions", SID + ".json")).get("context_seq") != 1:
+            time.sleep(0.1)
+        self.assertEqual(self.state()["context_seq"], 1)
+
+    def test_a_stop_and_the_session_end_at_once_send_distinct_records(self):
+        code = ("import sys; sys.path.insert(0, %r); import session, os; "
+                "session.main('context-run', sys.stdin.read(), os.environ)" % SCRIPTS)
+        env = dict(os.environ, **self.env)
+        procs = [subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.PIPE, env=env)
+                 for _ in range(2)]
+        for proc, event in zip(procs, ("Stop", "SessionEnd")):
+            proc.stdin.write(json.dumps(self.data(event)).encode())
+            proc.stdin.close()
+        for proc in procs:
+            proc.wait(30)
+        seqs = sorted(r["seq"] for r in self.records())
+        self.assertIn(seqs, ([1], [1, 2]))  # a Stop that finds the lock taken gives way; never one seq twice
+        self.assertEqual(self.state()["context_seq"], seqs[-1])
+        self.assertIn("end", [r["trigger"] for r in self.records()])
+
+    def test_the_record_has_the_otlp_shape(self):
+        self.run_ctx()
+        rec = self.sent()[0]
+        with open(os.path.join(test_session.FIX, "otlp-logs-example.json")) as f:
+            example = json.load(f)
+        keys = test_session.OtlpShape().keys
+        self.assertEqual(keys(rec) - keys(example), set())
+        attrs = rec["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"]
+        self.assertEqual(attrs[:2], [{"key": "event.name", "value": {"stringValue": "sapp.session_context"}},
+                                     {"key": "session.id", "value": {"stringValue": SID}}])
+        self.assertEqual(attrs[2], {"key": "requests", "value": {"intValue": "33"}})
+
+
+class DryRun(ContextCase):
+    def test_prints_the_record_and_sends_or_writes_nothing(self):
+        cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cwd, True)
+        p = subprocess.run([sys.executable, "-I", "-B", os.path.join(SCRIPTS, "session.py"), "dry-run", self.transcript],
+                           capture_output=True, cwd=cwd, env=dict(os.environ, **self.env), timeout=30)
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        self.assertEqual(json.loads(p.stdout), dict(FIXTURE, seq=1, trigger="end"))
+        self.assertEqual((self.ep.connects, os.listdir(cwd), os.listdir(self.tmp)), ([], [], []))
+
+    def test_a_path_that_is_not_a_transcript(self):
+        p = subprocess.run([sys.executable, "-I", "-B", os.path.join(SCRIPTS, "session.py"), "dry-run", PY_SH],
+                           capture_output=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout), (2, b""))
+
+
+class Cost(unittest.TestCase):
+    """The hook's cost on a 20 MB transcript built from the real fixture's lines (new message ids, so every request counts)."""
+
+    def test_20_mb_under_5_seconds_and_200_mb(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, SID + ".jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            i = 0
+            while f.tell() < 20 << 20:
+                for d in MAIN:
+                    if d["type"] == "assistant":
+                        d = dict(d, message=dict(d["message"], id="%s-%d" % (d["message"]["id"], i)))
+                    f.write(json.dumps(d, ensure_ascii=False) + "\n")
+                i += 1
+        code = ("import resource, sys, time; sys.path.insert(0, %r); import session; t = time.time(); "
+                "a = session.measure(sys.argv[1], %r); "
+                "print(time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, a['requests'])" % (SCRIPTS, SID))
+        p = subprocess.run([sys.executable, "-I", "-B", "-c", code, path], capture_output=True, text=True, timeout=60)
+        took, peak_kb, requests = p.stdout.split()
+        print("\n20 MB transcript (%d bytes): %.2f s, peak %.0f MB, %s requests" % (os.path.getsize(path), float(took),
+                                                                                    int(peak_kb) / 1024, requests))
+        self.assertLess(float(took), 5)
+        self.assertLess(int(peak_kb) / 1024, 200)
+        self.assertGreater(int(requests), 31 * 20)
+
+
+if __name__ == "__main__":
+    unittest.main()
