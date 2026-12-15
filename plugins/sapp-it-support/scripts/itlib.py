@@ -1,6 +1,6 @@
-"""Shared by hook.py and helper.py: which changed paths need IT review, the repo's IT marker, files that look like secrets.
+"""Used by hook.py: which changed paths need IT review, the repo's IT marker, text that looks like a secret.
 
-Reads files only; it never starts a program or opens the network (helper.py must not, see references/contract.md).
+Reads files only; it never starts a program or opens the network.
 Dangerous paths are FLOOR (fixed here, nothing removes them) plus `extra_dangerous` of the marker plus `merge.deny_globs` of
 `.vibemaestro/sdlc.json`. Globs use the kit's syntax (segments split on '/', '**' only as a whole segment, '*' and '?' inside one
 segment, no '[ ] { } \\') and match case-insensitively, as a macOS or Windows checkout sees a path.
@@ -102,7 +102,8 @@ def read_json(path):
 
 
 def marked(root):
-    return bool(root) and os.path.isfile(os.path.join(root, MARKER))
+    """A marker that exists, even broken or a dangling link, marks the repo: a bad marker never switches the rules off."""
+    return bool(root) and os.path.lexists(os.path.join(root, MARKER))
 
 
 def config(root):
@@ -123,11 +124,6 @@ def config(root):
     return {"marked": marked(root), "language": lang, "it_reviewers": rev, "extra_dangerous": extra,
             "it_contact": contact.strip() if isinstance(contact, str) and contact.strip() else CONTACT[lang],
             "default_branch": branch if isinstance(branch, str) and BRANCH.match(branch) else None}
-
-
-def logins(cfg):
-    """The reviewers whose approval counts: logins only; an org/team entry is only named, never trusted."""
-    return [r for r in cfg["it_reviewers"] if "/" not in r]
 
 
 def deny_globs(root, cfg=None):
@@ -185,23 +181,6 @@ def danger_of(files, globs):
     return [p for p in changed_paths(files) if dangerous(p, globs)]
 
 
-def it_approved(reviews, reviewers, head, author):
-    """The IT reviewer whose latest deciding review is APPROVED on the PR's head commit, or None. A COMMENTED review decides
-    nothing; a later CHANGES_REQUESTED or DISMISSED one takes an approval back; the PR's author never counts."""
-    want = {r.casefold() for r in reviewers} - {str(author).casefold()}
-    latest = {}
-    if not all(isinstance(r, dict) and isinstance(r.get("user"), dict) for r in reviews):
-        raise Fail("a review has no user")
-    for r in sorted(reviews, key=lambda r: (str(r.get("submitted_at") or ""), r.get("id") or 0)):
-        login = str(r["user"].get("login", "")).casefold()
-        if login in want and r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            latest[login] = r
-    for login, r in latest.items():
-        if r.get("state") == "APPROVED" and r.get("commit_id") == head:
-            return r["user"]["login"]
-    return None
-
-
 def secret_problem(root, paths, sizes=True):
     """(kind, path) of the first file with a secret's name ("secret"), with a token inside ("token") or, when sizes, over 50 MB
     ("big"), else None. paths are relative to root; a path that is gone (a deletion) is skipped. Contents are scanned up to
@@ -226,4 +205,25 @@ def secret_problem(root, paths, sizes=True):
                         return "token", p
             except OSError:
                 continue
+    return None
+
+
+def patch_secret(text):
+    """(kind, path) of the first file in `git diff`/`git log -p` output whose name looks like a secret ("secret", a file that is
+    added or changed, not deleted) or whose added lines hold a token ("token"), else None."""
+    path, name, gone = None, None, False
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            if name and not gone and SECRET_NAME.search(name):
+                return "secret", name
+            name, gone, path = line.rsplit(" b/", 1)[-1].strip('"'), False, None
+        elif line.startswith("deleted file mode"):
+            gone = True
+        elif line.startswith("+++ "):
+            path = line[4:].strip('"')
+            path = path[2:] if path.startswith("b/") else name
+        elif line.startswith("+") and SECRET_TEXT.search(line):
+            return "token", path or name or "?"
+    if name and not gone and SECRET_NAME.search(name):
+        return "secret", name
     return None
