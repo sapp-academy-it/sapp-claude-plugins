@@ -116,6 +116,41 @@ class H3PushAlone(Base):
         self.passed(self.bash("cd %s && git push -u origin work" % self.repo))
 
 
+class Round1(Base):
+    """Review round 1 (attacker): each command really did its harm on the round-1 head."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.repo, "src"))
+
+    def test_a_push_naming_the_repo_by_git_dir_from_another_folder_is_judged(self):
+        before = git(self.origin, "rev-parse", "main")
+        for cmd in ("cd /tmp && git --git-dir=%s/.git push origin work:main" % self.repo,
+                    "git -C /tmp --git-dir %s/.git push origin work:main" % self.repo,
+                    "GIT_DIR=%s/.git git push origin work:main" % self.repo,
+                    "export GIT_DIR=%s/.git; git push origin work:main" % self.repo):
+            self.blocked(self.bash(cmd, cwd=self.tmp), "git push phải đứng riêng")
+        self.blocked(self.bash("git --git-dir=$D push origin work:main", cwd=self.tmp), "không đọc rõ")
+        self.assertEqual(git(self.origin, "rev-parse", "main"), before)
+
+    def test_a_script_run_by_its_path_is_read(self):
+        p = self.put("p.sh", "#!/bin/sh\ngit push origin work:main\n")
+        os.chmod(p, 0o755)
+        self.blocked(self.bash("./p.sh"), "không đọc rõ")
+        self.blocked(self.bash("%s" % p), "không đọc rõ")
+
+    def test_a_checkout_or_restore_of_the_whole_tree_is_refused(self):
+        self.put(".claude/note.txt", "original\n")
+        for cmd in ("git checkout other -- .", "git restore --source=other .", "git checkout other -- ':/'",
+                    "git checkout other -- '*'", "git -C src checkout other -- ..", "git clean -fdx"):
+            self.blocked(self.bash(cmd), "cấu hình IT")
+        self.passed(self.bash("git checkout other -- notes.md"))
+
+    def test_a_path_built_by_a_substitution_is_seen(self):
+        self.blocked(self.bash('echo x > "$(echo .claude)/s"'), "cấu hình IT")
+        self.blocked(self.bash("echo x > $(echo .vibemaestro)/s"), "cấu hình IT")
+
+
 class H4ItFolders(Base):
     def setUp(self):
         super().setUp()

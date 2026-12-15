@@ -52,8 +52,11 @@ của IT trên GitHub: nó gắn cờ và gọi IT cho mọi PR chạm vùng c�
   có): kiểm tra trung tâm của IT là lưới sau.
 - Hook đọc chữ của lệnh. Một chương trình Claude tự viết rồi chạy, hay một lệnh `git-<tên>` cài thêm trên máy, vẫn dùng được token
   GitHub trên máy. Lệnh hook không đọc rõ (biến làm tên lệnh, `eval`, script) chỉ bị chặn khi có chữ đẩy hay merge.
-- Hook không lần theo đường dẫn nằm trong biến (`cd $D`, `rm $F`), symlink tạo ra rồi dùng ngay trong cùng một lệnh, hay nội dung
-  mã trong file script (chỉ mã viết ngay trong lệnh, `python -c`, được xét).
+- Hook không lần theo đường dẫn nằm trong biến (`cd $D`, `rm $F`) hay symlink tạo ra rồi dùng ngay trong cùng một lệnh. Script
+  chạy trực tiếp (`./x.sh`, `bash x.sh`, `python x.py`) được đọc tìm lệnh đẩy hay merge; script chạy qua `make`, `npm run` thì không.
+- Nội dung lấy từ commit, bản vá hay file nén (`git reset --hard`, `git switch`, `git merge`, `git stash pop`, `git apply`, `tar x`,
+  `unzip`) có thể đổi `.claude/` mà hook không thấy; kiểm tra trung tâm của IT vẫn gắn cờ PR nếu thay đổi đó được gửi lên. Ngược
+  lại, `git checkout .`, `git restore .`, `git clean` cả cây bị chặn vì chạm cả thư mục IT: bỏ thay đổi theo từng file.
 - Phần quét mật khẩu đọc phần đã stage và các commit sắp đẩy; file nhị phân và nội dung từ `git merge`, `cherry-pick`, `am` không
   được quét lúc commit (lúc đẩy thì có).
 - Một lệnh đẩy cần mạng: hook chạy thử nó (`--dry-run`) trước; không nối được GitHub thì lệnh đẩy bị chặn kèm lý do.

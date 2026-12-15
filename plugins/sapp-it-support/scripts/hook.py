@@ -64,7 +64,7 @@ GIT_KNOWN = {"add", "am", "apply", "archive", "bisect", "blame", "branch", "bund
              "subtree", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "var", "verify-commit", "verify-tag",
              "version", "whatchanged", "worktree", "lfs", "maintenance", "rerere", "credential", "mergetool", "difftool"}
 # git commands whose path arguments land in the work tree (a checkout, a move, a new repo or config file there)
-GIT_WRITES = {"rm", "mv", "checkout", "restore", "init", "clone", "worktree", "config"}
+GIT_WRITES = {"rm", "mv", "checkout", "restore", "init", "clone", "worktree", "config", "clean"}
 GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix"}
 PUSH_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress", "--no-verify",
               "--verify", "--atomic", "--no-atomic", "--porcelain", "-n", "--dry-run", "--tags", "--follow-tags",
@@ -182,7 +182,7 @@ def protected(rel):
 class Hook:
     def __init__(self, d):
         self.d, self.cwd = d, d.get("cwd")
-        self.cmds, self.pushes, self.commits, self.env = 0, [], [], {}
+        self.cmds, self.pushes, self.commits, self.env, self.gitenv = 0, [], [], {}, []
 
     # ------------------------------------------------------------------ entry
 
@@ -282,7 +282,6 @@ class Hook:
         assigns = []
         while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0].text) and not words[0].quoted:
             assigns.append(words.pop(0))
-        self.words_written([Word.of(a.text.split("=", 1)[1], a.dynamic) for a in assigns], cwd)
         argv, cwd2, assigns2 = self.unwrap(words, cwd)
         assigns += assigns2
         if not argv:
@@ -297,6 +296,8 @@ class Hook:
                 k, _, v = w.text.partition("=")
                 if k.startswith("GH_") and not w.dynamic:
                     self.env[k] = v
+                elif k in ("GIT_DIR", "GIT_WORK_TREE"):
+                    self.gitenv.append(w)
             return cwd
         if head.dynamic or any(c in head.text for c in "*?["):
             if self.marked(cwd2) and (any(PUSH_WORD.search(w.text) for w in argv) or SENSITIVE.search(flat(head.text))):
@@ -317,6 +318,8 @@ class Hook:
             self.code(argv, cwd2)
         elif name in ("xargs", "find"):
             self.inner(name, argv, cwd2, depth)
+        elif "/" in head.text.replace("\\", "/") and self.marked(cwd2):
+            self.code([head], cwd2, script=head.text)
         elif name not in READ_ONLY and self.marked(cwd2) and SENSITIVE.search(flat(" ".join(w.text for w in argv))):
             raise Block("unclear", name)  # setsid git push…, npx -c 'git push…', tmux new 'gh pr merge…'
         if name == "sed":
@@ -407,12 +410,12 @@ class Hook:
             return
         self.walk(segs, cwd, depth + 1)
 
-    def code(self, argv, cwd):
+    def code(self, argv, cwd, script=None):
         """python -c, node -e, a script file: a push, a merge or a ref write named in the code is unclear (the code's path words
         are judged with the other arguments)."""
-        texts = [w.text for w in argv[1:]]
+        texts = [script] if script else [w.text for w in argv[1:]]
         for j, t in enumerate(texts):
-            if t in ("-c", "-e", "--eval", "-p", "--print", "-r", "-E") and j + 1 < len(texts):
+            if t in ("-c", "-e", "--eval", "-p", "--print", "-r", "-E") and j + 1 < len(texts) and not script:
                 code = texts[j + 1]
                 if self.marked(cwd) and SENSITIVE.search(flat(code)):
                     raise Block("unclear", "%s %s" % (argv[0].text, t))
@@ -422,7 +425,7 @@ class Hook:
             if t.startswith("-"):
                 continue
             try:
-                with open(os.path.join(cwd or "", t), encoding="utf-8") as f:
+                with open(os.path.join(cwd or "", os.path.expanduser(t)), encoding="utf-8") as f:
                     code = f.read(CAP)
             except (OSError, UnicodeDecodeError):
                 return
@@ -451,6 +454,9 @@ class Hook:
 
     def git(self, args, cwd, assigns, depth):
         i, configured = 0, bool(assigns)
+        # GIT_DIR / GIT_WORK_TREE and --git-dir / --work-tree: git works on that repo, whatever the shell's folder
+        repo = [(a.text.split("=", 1)[1], a.dynamic) for a in assigns + self.gitenv
+                if a.text.split("=", 1)[0] in ("GIT_DIR", "GIT_WORK_TREE")]
         while i < len(args) and args[i].text.startswith("-"):
             t = args[i].text
             key = t.split("=", 1)[0]
@@ -458,18 +464,28 @@ class Hook:
                 return
             if key in GIT_VALUE:
                 val = t.split("=", 1)[1] if "=" in t else (args[i + 1].text if i + 1 < len(args) else "")
+                dyn = args[i].dynamic if "=" in t else i + 1 < len(args) and args[i + 1].dynamic
                 if key == "-C":
-                    if "=" not in t and i + 1 < len(args) and args[i + 1].dynamic:
+                    if dyn:
                         cwd = None
                     elif cwd or os.path.isabs(os.path.expanduser(val)):
                         cwd = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(val)))
                 else:
                     configured = True
+                    if key in ("--git-dir", "--work-tree"):
+                        repo.append((val, dyn))
                 i += 1 if "=" in t else 2
                 continue
             i += 1
         if i >= len(args):
             return
+        for val, dyn in repo:
+            if dyn or not (cwd or os.path.isabs(os.path.expanduser(val))):
+                cwd = None  # a repo the hook cannot name: the session's folder decides, a push there stops at H3
+            else:
+                cwd = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(val)))
+                if os.path.basename(cwd).casefold() == ".git":
+                    cwd = os.path.dirname(cwd)
         sub, rest = args[i], args[i + 1:]
         if sub.dynamic:
             if self.marked(cwd):
@@ -488,6 +504,8 @@ class Hook:
                     raise Block("unclear", "git " + sub.text)
                 return self.git(words + rest, cwd, assigns, depth + 1)
         if s == "push":
+            if repo and cwd is None:
+                raise Block("unclear", "git push --git-dir")
             self.pushes.append((rest, cwd, not configured))
         elif s in ("send-pack", "http-push") or s == "subtree" and any(w.text == "push" for w in rest):
             if self.marked(cwd):
@@ -499,9 +517,11 @@ class Hook:
             if s == "config":  # only a file it is told to write lands in the work tree
                 files = [rest[k + 1] for k, w in enumerate(rest[:-1]) if w.text in ("-f", "--file")]
                 paths = files + [w for w in rest if w.text.startswith("--file=")]
-            elif s == "init" and not paths:
+            elif s in ("init", "clean") and not paths:
                 paths = [Word.of(".")]
-            self.words_written(paths, cwd)
+            # git reads a quoted glob or a magic pathspec (:/, :(top)) itself: it may reach the IT folders
+            paths = [Word.of(".") if w.text.startswith(":") or any(c in w.text for c in "*?[") else w for w in paths]
+            self.words_written(paths, cwd, destructive=s in ("checkout", "restore", "rm", "mv", "clean"))
 
     def push(self, args, cwd, alone):
         root = self.marked(cwd)
@@ -883,7 +903,8 @@ class Parser:
                         i += 1
                         break
                     if c == "`" or c == "$" and s[i + 1:i + 2] == "(":
-                        x.dynamic, i = True, sub(i)
+                        k = sub(i)
+                        x.dynamic, x.text, i = True, x.text + "$" + s[i:k], k
                         continue
                     if c == "$":
                         x.dynamic = True
@@ -903,9 +924,8 @@ class Parser:
                     i += 2
             elif c == "`" or c == "$" and s[i + 1:i + 2] == "(" or c in "<>" and s[i + 1:i + 2] == "(":
                 x = cur()
-                x.dynamic = True
-                x.text += "$"
-                i = sub(i)
+                k = sub(i)
+                x.dynamic, x.text, i = True, x.text + "$" + s[i:k], k
             elif c == "$" and s[i + 1:i + 2] == "'":
                 j = i + 2
                 while j < n and s[j] != "'":
