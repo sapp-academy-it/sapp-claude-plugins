@@ -1,5 +1,6 @@
 ---
 issue: 25
+spec: kb/specs/2026-12-15-sc-session-context.md
 description: "sapp-session: gửi số liệu ngữ cảnh mỗi phiên (chỉ con số) lên telemetry của tổ chức, để biết vì sao một tài khoản dùng hết hạn mức Claude nhanh"
 type: task
 focus: P1
