@@ -1,5 +1,6 @@
 ---
 issue: 26
+spec: kb/specs/2026-12-15-sc-itsupport-nochain.md
 description: "sapp-it-support: agent IT Support không bao giờ nối lệnh; helper tự tạo thư mục nháp"
 type: bug
 focus: P1
