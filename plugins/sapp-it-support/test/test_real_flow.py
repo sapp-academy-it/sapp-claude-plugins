@@ -169,7 +169,9 @@ class SkillFlow(Installed):
         cmd = self.step(section, prefix)
         rc, err = self.hook(cmd, self.cwd)
         self.assertEqual(rc, 0, "hook refused %r: %s" % (cmd, err))
-        p = subprocess.run(["sh", "-c", cmd], cwd=self.cwd, capture_output=True, text=True, env=self.env)
+        # stdin closed, as in Claude Code's Bash tool: the fake gh reads stdin and would wait on an inherited open pipe
+        p = subprocess.run(["sh", "-c", cmd], cwd=self.cwd, capture_output=True, text=True, env=self.env,
+                           stdin=subprocess.DEVNULL)
         if ok:
             self.assertEqual(p.returncode, 0, "%r: %s%s" % (cmd, p.stdout, p.stderr))
         return p.stdout.strip()
