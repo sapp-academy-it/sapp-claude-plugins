@@ -151,6 +151,28 @@ class Round1(Base):
         self.blocked(self.bash("echo x > $(echo .vibemaestro)/s"), "cấu hình IT")
 
 
+class Round2(Base):
+    """Review round 2 (attacker): each command really did its harm on daedc41."""
+
+    def test_a_work_tree_elsewhere_does_not_move_the_check_off_the_repo(self):
+        os.makedirs(os.path.join(self.tmp, "else"))
+        before = git(self.origin, "rev-parse", "main")
+        for cmd, cwd in (("git --work-tree=/tmp push origin HEAD:main", None),
+                         ("git --work-tree=/tmp push --force origin HEAD:main", None),
+                         ("GIT_WORK_TREE=/tmp git push origin work:main", None),
+                         ("git --work-tree=.. push origin work:main", None),
+                         ("git --git-dir=%s/.git --work-tree=%s push origin work:main" % (self.repo, self.tmp), self.tmp)):
+            self.blocked(self.bash(cmd, cwd=cwd), "git push phải đứng riêng")
+        self.assertEqual(git(self.origin, "rev-parse", "main"), before)
+        self.put(".claude/notes.md", "x\n")
+        self.blocked(self.bash("git --git-dir=%s/.git --work-tree=%s rm --cached .claude/notes.md" % (self.repo, self.repo),
+                               cwd=self.tmp), "cấu hình IT")
+
+    def test_an_export_without_a_value_is_read(self):
+        self.passed(self.bash("export GIT_DIR; git status"))
+        self.blocked(self.bash("GIT_DIR=.git; export GIT_DIR; git push origin work:main"), "git push phải đứng riêng")
+
+
 class H4ItFolders(Base):
     def setUp(self):
         super().setUp()

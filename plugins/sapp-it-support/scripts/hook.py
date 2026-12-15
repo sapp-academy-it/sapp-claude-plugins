@@ -296,7 +296,7 @@ class Hook:
                 k, _, v = w.text.partition("=")
                 if k.startswith("GH_") and not w.dynamic:
                     self.env[k] = v
-                elif k in ("GIT_DIR", "GIT_WORK_TREE"):
+                elif k in ("GIT_DIR", "GIT_WORK_TREE") and "=" in w.text:
                     self.gitenv.append(w)
             return cwd
         if head.dynamic or any(c in head.text for c in "*?["):
@@ -455,8 +455,8 @@ class Hook:
     def git(self, args, cwd, assigns, depth):
         i, configured = 0, bool(assigns)
         # GIT_DIR / GIT_WORK_TREE and --git-dir / --work-tree: git works on that repo, whatever the shell's folder
-        repo = [(a.text.split("=", 1)[1], a.dynamic) for a in assigns + self.gitenv
-                if a.text.split("=", 1)[0] in ("GIT_DIR", "GIT_WORK_TREE")]
+        repo = [(a.text.partition("=")[2], a.dynamic) for a in assigns + self.gitenv
+                if a.text.partition("=")[0] in ("GIT_DIR", "GIT_WORK_TREE")]
         while i < len(args) and args[i].text.startswith("-"):
             t = args[i].text
             key = t.split("=", 1)[0]
@@ -479,21 +479,23 @@ class Hook:
             i += 1
         if i >= len(args):
             return
+        # every folder git may act on: the shell's, and the one each --git-dir / --work-tree names; one marked is enough
+        places, unknown = [cwd], False
         for val, dyn in repo:
             if dyn or not (cwd or os.path.isabs(os.path.expanduser(val))):
-                cwd = None  # a repo the hook cannot name: the session's folder decides, a push there stops at H3
+                unknown = True
             else:
-                cwd = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(val)))
-                if os.path.basename(cwd).casefold() == ".git":
-                    cwd = os.path.dirname(cwd)
+                p = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(val)))
+                places.append(os.path.dirname(p) if os.path.basename(p).casefold() == ".git" else p)
+        where = next((p for p in places if self.marked(p)), cwd)
         sub, rest = args[i], args[i + 1:]
         if sub.dynamic:
-            if self.marked(cwd):
+            if self.marked(where):
                 raise Block("unclear", "git " + sub.text)
             return
         s = sub.text.casefold()
-        if s not in GIT_KNOWN and self.marked(cwd):
-            alias = run(["git", "-C", cwd or self.cwd, "config", "--get", "alias." + s])[1].strip()
+        if s not in GIT_KNOWN and self.marked(where):
+            alias = run(["git", "-C", where or self.cwd, "config", "--get", "alias." + s])[1].strip()
             if alias.startswith("!"):
                 return self.nested(alias[1:] + " " + " ".join(shlex.quote(w.text) for w in rest),
                                    any(w.dynamic for w in rest), cwd, depth)
@@ -504,14 +506,14 @@ class Hook:
                     raise Block("unclear", "git " + sub.text)
                 return self.git(words + rest, cwd, assigns, depth + 1)
         if s == "push":
-            if repo and cwd is None:
+            if unknown:
                 raise Block("unclear", "git push --git-dir")
-            self.pushes.append((rest, cwd, not configured))
+            self.pushes.append((rest, where, not configured))
         elif s in ("send-pack", "http-push") or s == "subtree" and any(w.text == "push" for w in rest):
-            if self.marked(cwd):
+            if self.marked(where):
                 raise Block("push_check", "git " + s)
         elif s == "commit":
-            self.commits.append((rest, cwd, self.cmds == 1))
+            self.commits.append((rest, where, self.cmds == 1))
         elif s in GIT_WRITES:
             paths = [w for w in rest if not w.text.startswith("-") or w.text.startswith(("--file=", "--template="))]
             if s == "config":  # only a file it is told to write lands in the work tree
@@ -521,7 +523,8 @@ class Hook:
                 paths = [Word.of(".")]
             # git reads a quoted glob or a magic pathspec (:/, :(top)) itself: it may reach the IT folders
             paths = [Word.of(".") if w.text.startswith(":") or any(c in w.text for c in "*?[") else w for w in paths]
-            self.words_written(paths, cwd, destructive=s in ("checkout", "restore", "rm", "mv", "clean"))
+            for p in places:  # with --work-tree, git reads the paths in the work tree, not the shell's folder
+                self.words_written(paths, p, destructive=s in ("checkout", "restore", "rm", "mv", "clean"))
 
     def push(self, args, cwd, alone):
         root = self.marked(cwd)
