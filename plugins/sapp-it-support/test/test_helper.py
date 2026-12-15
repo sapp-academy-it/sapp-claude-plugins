@@ -72,9 +72,17 @@ class NoPrograms(HelperCase):
 class Info(HelperCase):
     def test_a_marked_repo(self):
         self.write(".vibemaestro/it-support.json", json.dumps(dict(support.marker(), default_branch=None)))
-        self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/trunk"),
-                         "marked: yes\nlanguage: vi\nmain: trunk\nit_contact: nhóm chat \"IT hỗ trợ\"\n"
-                         "it_reviewers: @it-reviewer-1 @hoasen-demo/it")
+        self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/trunk", "--origin", support.ORIGIN_URL),
+                         "marked: yes\nlanguage: vi\nmain: trunk\nrepo: hoasen-demo/sales-agents\n"
+                         "it_contact: nhóm chat \"IT hỗ trợ\"\nit_reviewers: @it-reviewer-1 @hoasen-demo/it")
+
+    def test_the_repo_comes_from_every_origin_form_and_nothing_else(self):
+        for url, repo in (("git@github.com:hoasen-demo/sales-agents.git", "hoasen-demo/sales-agents"),
+                          ("https://github.com/hoasen-demo/sales.agents/", "hoasen-demo/sales.agents"),
+                          ("http://local_proxy@127.0.0.1:41000/git/hoasen-demo/sales-agents", "hoasen-demo/sales-agents"),
+                          ("/tmp/origin.git", ""), ("", ""), ("sales-agents", ""),
+                          ("https://github.com/hoasen-demo/..", ""), ("https://github.com/-x/y", "")):
+            self.assertIn("\nrepo: %s\n" % repo, self.ok("info", "--root", self.repo, "--origin", url), url)
 
     def test_the_markers_default_branch_wins(self):
         self.write(".vibemaestro/it-support.json", json.dumps(support.marker(default_branch="develop")))
@@ -89,7 +97,7 @@ class Unmarked(HelperCase):
 
     def test_info_uses_the_defaults(self):
         self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/main"),
-                         "marked: no\nlanguage: vi\nmain: main\nit_contact: kênh liên hệ nội bộ của IT\nit_reviewers: IT")
+                         "marked: no\nlanguage: vi\nmain: main\nrepo: \nit_contact: kênh liên hệ nội bộ của IT\nit_reviewers: IT")
 
     def test_the_floor_still_sends_a_pr_to_it(self):
         support.git(self.repo, "switch", "-q", "-c", "work/x")
@@ -131,16 +139,16 @@ class Save(HelperCase):
 
     def test_a_work_branch_without_pr_commits_here(self):
         self.write("a.md")
-        self.assertEqual(self.save("work/x", support.fixture_json("gh", "pr-list-none.json")), "commit-here")
+        self.assertEqual(self.save("work/x", []), "commit-here")
 
     def test_a_branch_whose_pr_merged_gets_a_new_branch(self):
         self.write("a.md")
-        self.assertEqual(self.save("work/x", support.fixture_json("gh", "pr-list-head.json")), "new-branch done")
+        self.assertEqual(self.save("work/x", support.fixture_json("gh", "rest-pr-list-head.json")), "new-branch done")
 
     def test_a_branch_whose_pr_waits_for_it_gets_a_new_branch(self):
         self.write("a.md")
-        prs = support.fixture_json("gh", "pr-list-head.json")
-        open_pr = dict(prs[0], state="OPEN", number=173, labels=[{"name": "can-it-duyet"}])
+        prs = support.fixture_json("gh", "rest-pr-list-head.json")
+        open_pr = dict(prs[0], state="open", number=173, labels=[{"name": "can-it-duyet"}])
         self.assertEqual(self.save("work/x", prs + [open_pr]), "new-branch wait")
         self.assertEqual(self.save("work/x", [dict(open_pr, labels=[])]), "commit-here")
 
@@ -212,19 +220,22 @@ class PreparePr(HelperCase):
 
 
 class MergePlan(HelperCase):
-    def plan(self, view=None, checks=None, paths="a.md", head=H):
-        v = dict(support.fixture_json("gh", "pr-view.json"), state="OPEN", mergeable="MERGEABLE")
+    def plan(self, view=None, checks=None, statuses=None, paths="a.md", head=H):
+        v = support.fixture_json("gh", "rest-pull-open.json")
         v.update(view or {})
-        c = support.fixture("gh", "checks.json") if checks is None else checks
+        c = support.fixture("gh", "rest-check-runs.json") if checks is None else checks
+        st = support.fixture("gh", "rest-status-none.json") if statuses is None else statuses
         args = ["merge-plan", "--root", self.repo, "--view", self.put("view.json", v), "--checks", self.put("checks.json", c),
-                "--paths", self.put("paths", paths.replace(" ", "\0")), "--local-head", head,
+                "--statuses", self.put("statuses.json", st), "--paths", self.put("paths", paths.replace(" ", "\0")), "--local-head", head,
                 "--comment-out", os.path.join(self.t, "c.md")]
         rc, out, err = self.run_helper(*args)
         return rc, out.splitlines()[0]
 
     def test_a_ready_normal_pr_merges_on_its_head(self):
         self.assertEqual(self.plan(), (0, "merge " + H))
-        self.assertEqual(self.plan(checks=support.fixture("gh", "checks-none.stderr.txt")), (0, "merge " + H))
+        self.assertEqual(self.plan(checks='{"total_count": 0, "check_runs": []}'), (0, "merge " + H))
+        runs = support.fixture("gh", "rest-check-runs.json")
+        self.assertEqual(self.plan(checks=runs + runs), (0, "merge " + H))  # gh api --paginate: one object per page
 
     def test_a_dangerous_pr_is_never_merged_even_when_checks_pass(self):
         self.assertEqual(self.plan(paths="a.md .github/workflows/ci.yml"), (0, "wait-it call-it"))
@@ -234,20 +245,30 @@ class MergePlan(HelperCase):
         self.assertFalse(os.path.exists(os.path.join(self.t, "c.md")))
 
     def test_checks_and_mergeability(self):
-        failing = json.dumps([{"bucket": "pass", "name": "a"}, {"bucket": "fail", "name": "test"}])
-        self.assertEqual(self.plan(checks=failing), (0, "checks-fail"))
-        self.assertEqual(self.plan(checks=support.fixture("gh", "checks-pending.json")), (0, "checks-wait"))
-        self.assertEqual(self.plan(view={"mergeable": "CONFLICTING"}), (0, "conflict"))
-        self.assertEqual(self.plan(view={"mergeable": "UNKNOWN"}), (0, "unknown"))
-        self.assertEqual(self.plan(view=support.fixture_json("gh", "pr-view-mergeable.json")), (0, "merge " + H))
+        def runs(*rs):
+            return json.dumps({"total_count": len(rs), "check_runs": [dict(zip(("name", "status", "conclusion"), r)) for r in rs]})
+        self.assertEqual(self.plan(checks=runs(("a", "completed", "skipped"), ("test", "completed", "failure"))),
+                         (0, "checks-fail"))
+        for bad in ("cancelled", "timed_out", "action_required", "stale", None):
+            self.assertEqual(self.plan(checks=runs(("test", "completed", bad))), (0, "checks-fail"), bad)
+        self.assertEqual(self.plan(checks=runs(("test", "in_progress", None))), (0, "checks-wait"))
+        self.assertEqual(self.plan(checks=runs(("test", "queued", None))), (0, "checks-wait"))
+        status = '{"state": "%s", "statuses": [{"context": "ci/x", "state": "%s"}]}'
+        self.assertEqual(self.plan(statuses=status % ("failure", "error")), (0, "checks-fail"))
+        self.assertEqual(self.plan(statuses=status % ("pending", "pending")), (0, "checks-wait"))
+        self.assertEqual(self.plan(statuses=status % ("success", "success")), (0, "merge " + H))
+        self.assertEqual(self.plan(view={"mergeable": False, "mergeable_state": "dirty"}), (0, "conflict"))
+        self.assertEqual(self.plan(view={"mergeable": None, "mergeable_state": "unknown"}), (0, "unknown"))
 
     def test_unsent_work_and_closed_prs(self):
         self.assertEqual(self.plan(head="b" * 40), (0, "send-first"))
-        self.assertEqual(self.plan(view={"state": "MERGED"}), (0, "not-open"))
+        self.assertEqual(self.plan(view={"state": "closed"}), (0, "not-open"))
 
     def test_unreadable_checks_are_bad_input(self):
         self.assertEqual(self.plan(checks="HTTP 502: server error"), (2, "bad-input"))
         self.assertEqual(self.plan(checks="{}"), (2, "bad-input"))
+        self.assertEqual(self.plan(checks='{"message": "No commit found for SHA"}'), (2, "bad-input"))
+        self.assertEqual(self.plan(statuses="[]"), (2, "bad-input"))
 
 
 class PushError(HelperCase):

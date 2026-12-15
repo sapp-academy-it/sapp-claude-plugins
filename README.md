@@ -58,7 +58,7 @@ Hook của plugin xét lệnh trước khi Claude chạy:
 | | Ở đâu | Chặn gì |
 | :--- | :--- | :--- |
 | Lưu file nguy hiểm | mọi repo | `git add`, `git commit` đưa vào bản lưu một file trông như mật khẩu, khoá hay token (`.env`, khoá riêng, `ghp_…`, `github_pat_…`, `sk-…`, `AKIA…`, `xox?-…`) hay file lớn hơn 50 MB |
-| Merge và đẩy nguy hiểm | chỉ repo IT đã cài (có file `.vibemaestro/it-support.json`), và mọi lệnh của agent `it-support` | merge PR chạm vùng cần IT duyệt khi chưa có người duyệt IT Approve trên bản mới nhất; mọi lệnh đẩy trừ `git push -u origin <nhánh làm việc>` (không lên nhánh chính, không đẩy ép, không đẩy hàng loạt); đổi cài đặt Git ngoài vài khoá; sửa thẳng thư mục `.git`; ghi lên GitHub bằng `gh api`, `curl`, `wget`; lệnh gián tiếp nhắc git hay gh mà hook không đọc rõ được |
+| Merge và đẩy nguy hiểm | chỉ repo IT đã cài (có file `.vibemaestro/it-support.json`), và mọi lệnh của agent `it-support` | merge PR chạm vùng cần IT duyệt khi chưa có người duyệt IT Approve trên bản mới nhất; mọi lệnh đẩy trừ `git push -u origin <nhánh làm việc>` (không lên nhánh chính, không đẩy ép, không đẩy hàng loạt); đổi cài đặt Git ngoài vài khoá; sửa thẳng thư mục `.git` hay thư mục cài plugin của Claude Code; ghi lên GitHub bằng `curl`, `wget`, hay `gh api` ngoài bốn lệnh REST của agent (tạo PR, bình luận, gắn nhãn, merge xét như `gh pr merge`) trên đúng repo `origin`; lệnh gián tiếp nhắc git hay gh mà hook không đọc rõ được |
 
 Hook **không bao giờ** chặn:
 

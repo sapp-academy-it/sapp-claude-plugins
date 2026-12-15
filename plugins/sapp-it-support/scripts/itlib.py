@@ -159,6 +159,14 @@ def json_values(text):
     return out
 
 
+def repo_of(url):
+    """`owner/name` from a remote URL (https, ssh, scp-like, or a proxy URL ending in /owner/name), or "" when it has no two
+    path parts."""
+    parts = [p for p in re.split(r"[/:]", re.sub(r"(\.git)?/*$", "", (url or "").strip())) if p]
+    repo = "/".join(parts[-2:])
+    return repo if len(parts) >= 3 and TEAM.match(repo) else ""
+
+
 def changed_paths(files):
     """Every path a PR's REST file list touches: the new name and, for a rename or copy, the old one."""
     out = []

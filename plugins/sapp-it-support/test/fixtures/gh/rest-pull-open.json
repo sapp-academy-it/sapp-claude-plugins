@@ -1,0 +1,20 @@
+{
+ "url": "https://api.github.com/repos/hoasen-demo/sales-agents/pulls/52",
+ "html_url": "https://github.com/hoasen-demo/sales-agents/pull/52",
+ "number": 52,
+ "state": "open",
+ "title": "Add weekly report",
+ "labels": [],
+ "merged_at": null,
+ "head": {
+  "ref": "work/2026-11-23-0915-bao-cao-tuan",
+  "sha": "668d54b01503d5ec9f78399b642f92507f676880"
+ },
+ "base": {
+  "ref": "main"
+ },
+ "mergeable": true,
+ "mergeable_state": "clean",
+ "draft": false,
+ "changed_files": 1
+}
