@@ -58,7 +58,7 @@ cũng tính. `merge.deny_globs` không đọc được thì không quyết đư�
 | Ghi vào thư mục `.git` của repo (lệnh shell, Edit/Write) | chặn, trừ thư mục tạm `sapp-it-support` của agent trong `.git` (chuyển hướng `>`, tham số của script trợ giúp và của `gh`); script trợ giúp tự tạo thư mục này |
 | Sửa, chuyển, xoá `.claude/` và `.vibemaestro/` ở gốc repo có dấu | chặn với mọi phiên, mọi lệnh không chỉ đọc nêu tên chúng (kể cả qua `..`, symlink, hoa thường, tên ngắn `CLAUDE~1`) và Edit/Write; cùng tên ở chỗ khác (`~/.claude`, thư mục con) không bị xét |
 | Ghi GitHub bằng `gh api` | chỉ bốn lệnh REST trên đúng repo `origin`: tạo PR, bình luận, gắn nhãn, merge (xét như `gh pr merge`); tệp gửi kèm chỉ từ thư mục tạm |
-| Đường dẫn ngoài repo (thư mục nhà, `~/.claude`, thư mục cài plugin, `$CLAUDE_CONFIG_DIR`) | không xét |
+| Đường dẫn ngoài repo (thư mục nhà, `~/.claude`, thư mục cài plugin, `$CLAUDE_CONFIG_DIR`) | không xét với phiên của nhân viên; agent `it-support` vẫn không ghi vào file cấu hình Git, thư mục `.git` nào hay thư mục cài plugin |
 | Thư mục hook không theo được (`cd $D`) | giữ trạng thái thư mục trước đó |
 | Khi chính nó lỗi (không Python, hết giờ, crash) | cho qua |
 
@@ -69,5 +69,6 @@ tạm và không bao giờ chạy git, gh hay mở mạng. Hook chỉ tin script
 
 Giới hạn (lưới sau là review trên GitHub): ở repo không có dấu, lệnh không có chữ git, gh, curl, wget hay lệnh web đi qua bộ lọc đầu
 (`$G push origin main`, `rg --pre ./x.sh foo`); ở repo có dấu, lệnh hook không đọc rõ mà không nêu git, gh, `.claude` hay
-`.vibemaestro` vẫn được cho qua để không chặn việc thường; `http PUT …` của httpie không bị xét là ghi lên GitHub. `git merge main`
+`.vibemaestro` vẫn được cho qua để không chặn việc thường; chương trình tự tính đường dẫn (`find … -delete`, `xargs`, `tar`, `rsync`,
+`git apply`, `git rm -r .`) và symlink tạo rồi dùng ngay trong cùng lệnh vẫn đổi được `.claude/`, `.vibemaestro/`; `http PUT …` của httpie không bị xét là ghi lên GitHub. `git merge main`
 trên nhánh làm việc được phép: nó không đụng nhánh chính. Rào chỉ chạy khi plugin bật và hook chạy được: nó cho qua khi chính nó lỗi.

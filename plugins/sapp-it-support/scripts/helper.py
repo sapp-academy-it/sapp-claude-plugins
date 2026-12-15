@@ -127,8 +127,11 @@ def scratch(root):
     if os.path.isdir(dot):
         gitdir, shape = dot, [".git"]
     elif os.path.isfile(dot):
-        with open(dot, encoding="utf-8", errors="replace") as f:
-            line = f.readline().strip()
+        try:
+            with open(dot, encoding="utf-8", errors="replace") as f:
+                line = f.readline().strip()
+        except OSError as e:
+            raise NoScratch(".git file (%s)" % e.__class__.__name__)
         if not line.startswith("gitdir:"):
             raise NoScratch(".git file")
         gitdir, shape = os.path.join(root, line[len("gitdir:"):].strip()), [".git", "worktrees", None]
@@ -154,8 +157,11 @@ def scratch(root):
 
 
 def write(root, path, text):
-    """Write a file the agent named (in T), making T first when it is missing; never through a link at the file."""
-    if not os.path.isdir(os.path.dirname(os.path.abspath(path))):
+    """Write a file the agent named (in T), making T first when it is missing; never through a link at the file or its folder."""
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.islink(folder):
+        raise NoScratch(os.path.basename(folder) + " is a link")
+    if not os.path.isdir(folder):
         scratch(root)
     try:
         # shortcut: Windows has no O_NOFOLLOW, so a link planted in T is followed there; hook.py still checks each path named

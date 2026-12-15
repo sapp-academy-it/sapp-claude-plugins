@@ -1,5 +1,5 @@
 {
-  "description": "sapp-it-support: chặn lưu secret hay file quá lớn ở mọi repo; trong repo có dấu IT (.vibemaestro/it-support.json) chặn merge, đẩy và ghi GitHub nguy hiểm. Chỉ xét lệnh Bash nhắc git, gh, curl, wget và việc sửa file trong thư mục .git; lỗi của chính hook thì cho qua.",
+  "description": "sapp-it-support: chặn lưu secret hay file quá lớn ở mọi repo; trong repo có dấu IT (.vibemaestro/it-support.json) chặn merge, đẩy và ghi GitHub nguy hiểm. giữ .claude/ và .vibemaestro/ ở gốc repo có dấu. Trong repo có dấu xét mọi lệnh; ở chỗ khác chỉ xét lệnh Bash nhắc git, gh, curl, wget, .claude, .vibemaestro và việc sửa file trong thư mục .git; lỗi của chính hook thì cho qua.",
   "hooks": {
     "PreToolUse": [
       {

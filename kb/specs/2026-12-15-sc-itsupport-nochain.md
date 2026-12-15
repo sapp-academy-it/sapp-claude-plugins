@@ -40,14 +40,14 @@ AC1–AC6 dưới đây là sáu điểm "What must be true" của brief (helper
 9. Khi xem `plugin.json` và mục sapp-it-support trong `marketplace.json`, thì phiên bản là `0.2.0`; README và CHANGELOG có ghi chú tiếng Việt có dấu. → AC6
 10. Khi một phiên bất kỳ trong repo có dấu sửa, chuyển hay xoá `<gốc>/.claude/**` hay `<gốc>/.vibemaestro/**` bằng Edit/Write, chuyển hướng hay lệnh không chỉ đọc (kể cả qua `..`, symlink, hoa thường, tên 8.3, lệnh không nhắc git), thì bị chặn với câu "cấu hình IT của repo"; đọc thì qua; `~/.claude`, thư mục con `docs/.claude` và repo không dấu thì qua. → AC7
 11. Khi đẩy một nhánh đang theo dõi nhánh khác tên mà không viết đích, thì bị chặn và được bảo viết `<nhánh>:<nhánh>`; skill luôn đẩy dạng đó, và test luồng chạy với `push.default=upstream` mà nhánh chính trên remote không đổi. → AC7, AC4
-12. Khi ghi vào thư mục cài plugin, `~/.gitconfig` hay `.git` của một repo khác, thì hook không xét; `.git` của repo (cả worktree) vẫn bị chặn trừ `T`. → AC7
+12. Khi phiên của nhân viên ghi vào thư mục cài plugin, `~/.gitconfig` hay `.git` của một repo khác, thì hook không xét; agent `it-support` vẫn bị chặn ở các chỗ đó như ở base (review vòng 1: một dòng trong cấu hình Git chạy được chương trình, sửa thư mục cài plugin tắt được rào); `.git` của repo (cả worktree) vẫn bị chặn trừ `T`. → AC7
 
 ## Rủi ro cần test phủ
 
 1. `T` đã có sẵn là symlink trỏ ra ngoài kho, hay vào `.git/hooks`: không tạo, không ghi.
 2. `T` có sẵn là thư mục thật: dùng lại, không lỗi (chạy `info` hai lần liền).
 3. `<R>/.git` là symlink tới một thư mục khác.
-4. File `.git` của worktree có `gitdir: ../../x` hay `gitdir:` trỏ tới thư mục không có dạng `.git/worktrees/<tên>` (kể cả submodule `.git/modules/<tên>`).
+4. File `.git` của worktree có `gitdir: ../../x` hay `gitdir:` trỏ tới thư mục không có dạng `.git/worktrees/<tên>` (kể cả submodule `.git/modules/<tên>`); `..` chỉ bị từ chối khi đưa ra khỏi dạng đó (gitdir của worktree thật vốn nằm ngoài thư mục của nó).
 5. `--root` không phải kho git (không có `.git`): không tạo gì.
 6. Đường kho có dấu cách và chữ Việt có dấu.
 7. Cache plugin qua symlink và thư mục cấu hình không tên `.claude` (`CLAUDE_CONFIG_DIR`): lệnh helper vẫn được tin.

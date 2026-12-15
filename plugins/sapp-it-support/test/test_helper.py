@@ -142,6 +142,27 @@ class Scratch(HelperCase):
             self.assertEqual(sorted(os.listdir(target)), before)
             os.remove(link)
 
+    def test_an_output_through_a_link_already_at_t_is_refused(self):
+        """Review round 1, D4: T made a link after info ran; prepare-pr must not write through it."""
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        os.symlink(outside, os.path.join(self.repo, ".git", "sapp-it-support"))
+        self.refused(self.repo, "prepare-pr", "--root", self.repo, "--paths", self.put("paths", ""), "--summary", "x",
+                     "--body-out", os.path.join(self.repo, ".git", "sapp-it-support", "body.md"))
+        self.assertEqual(os.listdir(outside), [])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads any file")
+    def test_an_unreadable_git_file_is_refused_not_a_crash(self):
+        """Review round 1, D4: a .git file the helper cannot read gives bad-input, not a traceback."""
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        dot = os.path.join(other, ".git")
+        with open(dot, "w") as f:
+            f.write("gitdir: x\n")
+        os.chmod(dot, 0)
+        self.addCleanup(os.chmod, dot, 0o600)
+        self.refused(other)
+
     def test_t_as_a_file_is_refused(self):
         self.write(".git/sapp-it-support", "x")
         self.refused(self.repo)

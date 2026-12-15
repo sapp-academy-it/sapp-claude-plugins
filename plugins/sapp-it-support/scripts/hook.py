@@ -160,6 +160,7 @@ MSG = {
         "no_default": "dấu IT của repo này thiếu default_branch nên chưa đẩy được; nhắn IT",
         "config": "chỉ được đổi các cài đặt Git sau: %s (lệnh: %s); cần đổi cài đặt khác thì nhắn IT",
         "git_dir": "không sửa trực tiếp thư mục .git (%s): đó là cấu hình riêng của Git; cần đổi gì thì nhắn IT",
+        "cache": "không sửa thư mục cài plugin của Claude Code (%s): Claude Code tự cài và cập nhật plugin; cần đổi gì thì nhắn IT",
         "protected": "không sửa, chuyển hay xoá cấu hình IT của repo (%s): .claude và .vibemaestro ở gốc repo do IT cài; cần đổi gì "
                      "thì nhắn IT",
         "push_mapped": "nhánh %s đang theo dõi một nhánh khác trên GitHub, lệnh đẩy này có thể đẩy nhầm sang đó; viết rõ đích: "
@@ -201,6 +202,8 @@ MSG = {
         "no_default": "this repo's IT marker has no default_branch, so pushing is off; message IT",
         "config": "only these Git settings may change: %s (command: %s); message IT for any other",
         "git_dir": "the .git folder is not to be edited directly (%s): it is Git's own setup; message IT if something must change",
+        "cache": "Claude Code's plugin folder is not to be edited (%s): Claude Code installs and updates plugins itself; message IT "
+                 "if something must change",
         "protected": "IT's setup of this repo is not to be edited, moved or removed (%s): .claude and .vibemaestro at the repo root "
                      "belong to IT; message IT if something must change",
         "push_mapped": "branch %s tracks another branch on GitHub, so this push may land there; name the target: "
@@ -361,10 +364,30 @@ def installed(full, f):
     return os.path.isfile(full)
 
 
+def plugin_cache(p, cwd):
+    """p is, or leads to, where Claude Code installs marketplace sapp's plugins (this hook lives there): by name (…/plugins/cache,
+    …/plugins/cache/sapp/…) or, links resolved, the Claude config folder, its plugins and cache folders or anything in cache/sapp.
+    Judged for the it-support agent only. shortcut: a write into a folder above the config folder (cp -r x ~) is not seen."""
+    full = os.path.expanduser(p)
+    full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
+    for cand in (os.path.normpath(full), os.path.realpath(full)):
+        parts = [unicodedata.normalize("NFC", x).rstrip(" .").casefold() for x in cand.replace("\\", "/").split("/")]
+        if any(parts[k:k + 2] == ["plugins", "cache"] and parts[k + 2:k + 3] in ([], ["sapp"]) for k in range(len(parts))):
+            return True
+    conf = os.path.normcase(os.path.realpath(claude_dir()))
+    real = os.path.normcase(os.path.realpath(full))
+    zone = os.path.join(conf, "plugins", "cache")
+    return real in (conf, os.path.dirname(zone), zone) or real == os.path.join(zone, "sapp") or \
+        real.startswith(os.path.join(zone, "sapp") + os.sep)
+
+
 def protected(p, cwd):
     """p is, or lies in, the .claude or .vibemaestro folder at the root of a repo carrying the IT marker (by name, any case, with the
     trailing dots or spaces or `:stream` Windows drops, by an 8.3 name, through `..` or a link): IT's setup of that repo. The same
-    names anywhere else (~/.claude, a sub-folder of the repo) are not IT's."""
+    names anywhere else (~/.claude, a sub-folder of the repo) are not IT's. A NUL (no real path holds one) counts, rather than
+    crash and let the call through."""
+    if "\0" in p:
+        return True
     full = os.path.expanduser(p)
     full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
     for cand in (os.path.normpath(full), os.path.realpath(full)):
@@ -443,10 +466,14 @@ class Guard:
         """Edit/Write into a .git folder: blocked where (b) applies, for the repo of cwd or of that .git folder."""
         if not isinstance(p, str) or not p:
             return
-        hits = [h for h in git_dirs(p, cwd) if itlib.marked(h[0]) or os.path.normcase(h[0]) in self.homes(cwd)]
-        if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or protected(p, cwd):
+        hits = git_dirs(p, cwd)
+        if not self.agent:  # the person's sessions: only the repo's own .git; the agent: any .git, as everything it writes
+            hits = [h for h in hits if itlib.marked(h[0]) or os.path.normcase(h[0]) in self.homes(cwd)]
+        config = self.agent and git_config_file(p, cwd)
+        if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or config or protected(p, cwd) or \
+                self.agent and plugin_cache(p, cwd):
             self.lang = itlib.config(self.root(cwd) or (hits[0][0] if hits else None))["language"]
-            self.block("git_dir" if hits else "protected", p)
+            self.block("git_dir" if hits or config else "protected" if protected(p, cwd) else "cache", p)
 
     def root(self, cwd):
         """The git root of cwd (cached), or None outside a repo."""
@@ -590,11 +617,10 @@ class Guard:
         self.seen_strict = self.seen_strict or strict
         if strict and any(r.dynamic for r in redirects):
             raise Unclear("chuyển hướng tới " + next(r.text for r in redirects if r.dynamic))
-        if strict:
-            for r in redirects:
-                key = self.writes_git_dir(r.text, cwd, scratch_ok=True)
-                if key:
-                    self.block(key, r.text)
+        for r in redirects:  # IT's setup of a marked repo is judged from any folder, as the Write tool is
+            key = self.writes_git_dir(r.text, cwd, scratch_ok=True, strict=strict)
+            if key:
+                self.block(key, r.text)
         for w in words:
             if re.match(r"(?i)^(?:GIT|GH|GITHUB)_[A-Z0-9_]*=", w.text) or re.match(r"(?i)^(?:GIT|GH|GITHUB)_", w.text) and \
                     words[0].text.casefold() in ("export", "set", "declare", "typeset", "readonly", "local", "setx"):
@@ -629,10 +655,13 @@ class Guard:
                 not (name == "claude" and [w.text for w in argv[1:]] == ["--version"]):
             self.block("agent", " ".join(w.text for w in argv)[:120])
         lister = name == "find" and not any(w.text in ("-delete", "-fprint", "-fprint0", "-fprintf", "-fls") for w in argv)
-        if strict and not lister and name not in READ_ONLY | {"cd", "set-location", "sl", "chdir", "pushd", "popd"}:
-            here = git_dirs(cwd, cwd) if cwd and name != "git" else []
+        if not lister and name not in READ_ONLY | {"cd", "set-location", "sl", "chdir", "pushd", "popd"}:
+            here = git_dirs(cwd, cwd) if strict and cwd and name != "git" else []
             if here and not scratch(here):
                 self.block("git_dir", cwd)
+            if strict and self.agent and cwd and plugin_cache(cwd, cwd):
+                self.block("cache", cwd)
+            wcwd = self.git_dir_c(argv[1:], cwd) if name == "git" else cwd  # git -C <d> reads its paths in <d>
             prev = ""
             for w in words[:i] + argv[1:]:
                 skip = prev in EXCLUDES or w.text.startswith(("--exclude=", "--exclude-dir=", "--ignore="))
@@ -641,7 +670,7 @@ class Guard:
                     continue
                 for t in {w.text, w.text.split("=", 1)[-1]}:
                     # the helper and gh read and write the agent's scratch files (<T>/status, --body-file, -F body=@<T>/…)
-                    key = self.writes_git_dir(t, cwd, scratch_ok=name in ("mkdir", "gh") or bool(helper))
+                    key = self.writes_git_dir(t, wcwd, scratch_ok=name in ("mkdir", "gh") or bool(helper), strict=strict)
                     if key:
                         self.block(key, w.text)
         if name in ("cd", "set-location", "sl", "chdir", "pushd"):
@@ -717,10 +746,23 @@ class Guard:
             return cwd
         return cwd
 
-    def writes_git_dir(self, word, cwd, scratch_ok):
+    def git_dir_c(self, args, cwd):
+        """The folder git works in after its leading -C options (None when one cannot be read: paths then resolve as absolute
+        or not at all)."""
+        i = 0
+        while i + 1 < len(args) and args[i].text == "-C":
+            d = args[i + 1]
+            if d.dynamic or not cwd and not os.path.isabs(os.path.expanduser(d.text)):
+                return None
+            cwd = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(d.text)))
+            i += 2
+        return cwd
+
+    def writes_git_dir(self, word, cwd, scratch_ok, strict=True):
         """The message key ("git_dir" or "protected") when a path word lands in the repo's .git folder (by name, case, 8.3 name, a
-        link, or a glob) or in IT's setup of a marked repo; scratch_ok spares the agent's own scratch folder in .git. Words that
-        are no path (flags, plain text) resolve to neither."""
+        link, or a glob), in IT's setup of a marked repo, and for the it-support agent in any .git, Git config file or the plugin
+        folder ("cache"); scratch_ok spares the agent's own scratch folder in .git. Not strict: only IT's setup. Words that are no
+        path (flags, plain text) resolve to none."""
         if not word or word.startswith("-"):
             return None
         cands = [word]
@@ -729,13 +771,19 @@ class Guard:
                 cands = glob.glob(word if os.path.isabs(word) else os.path.join(cwd or "", word)) or [word]
             except (OSError, ValueError, re.error):
                 return "git_dir"
-        homes = self.homes(cwd)
+        homes = self.homes(cwd) if strict and not self.agent else set()
         for c in cands:
             if protected(c, cwd):
                 return "protected"
-            hits = [h for h in git_dirs(c, cwd) if itlib.marked(h[0]) or os.path.normcase(h[0]) in homes]
-            if hits and not (scratch_ok and scratch(hits)):
+            if not strict:
+                continue
+            hits = git_dirs(c, cwd)
+            if not self.agent:  # the person's sessions: only the repo's own .git (owner, 15/12/2026)
+                hits = [h for h in hits if itlib.marked(h[0]) or os.path.normcase(h[0]) in homes]
+            if hits and not (scratch_ok and scratch(hits)) or self.agent and git_config_file(c, cwd):
                 return "git_dir"
+            if self.agent and plugin_cache(c, cwd):
+                return "cache"
         return None
 
     def inner(self, argv):

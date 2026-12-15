@@ -64,7 +64,7 @@ Hook của plugin xét lệnh trước khi Claude chạy. Đây là rào duy nh�
 Hook **không bao giờ** chặn:
 
 - việc thường (chạy `npm`, script Python, xem hay sửa file ngoài `.git`, `.claude/`, `.vibemaestro/` của repo): ở repo chưa cài thì lệnh không nhắc `git`, `gh`, `curl`, `wget` hay lệnh web đi qua ngay; ở repo đã cài thì hook đọc mọi lệnh nhưng chỉ chặn đúng các việc trong bảng trên;
-- đường dẫn ngoài repo: thư mục nhà, `~/.claude`, thư mục cài plugin, `$CLAUDE_CONFIG_DIR` là máy của nhân viên, hook không xét;
+- đường dẫn ngoài repo: thư mục nhà, `~/.claude`, thư mục cài plugin, `$CLAUDE_CONFIG_DIR` là máy của nhân viên, hook không xét với phiên của nhân viên (agent `it-support` thì vẫn không được ghi vào file cấu hình Git, thư mục `.git` nào hay thư mục cài plugin: một dòng ở đó chạy được chương trình hay tắt được rào);
 - khi chính hook gặp lỗi: máy không có Python 3.9 trở lên, không có `sh`, hook quá thời gian hay hỏng. Lệnh vẫn chạy, máy không bị khoá. Không còn lớp chặn nào chặn cả khi lỗi.
 
 Giới hạn:
@@ -72,7 +72,8 @@ Giới hạn:
 - Nút Merge trên trang GitHub không bị chặn: tổ chức của các repo phòng ban dùng gói Free, không có luật bảo vệ nhánh.
 - Chat trên claude.ai không có hook: các chặn trên chỉ có trong Claude Code.
 - Hook đọc chữ của lệnh. Một chương trình Claude tự viết rồi chạy (một file script là đủ) vẫn dùng được token GitHub trên máy và sửa được file; ở repo chưa cài, lệnh không nhắc git, gh, curl, wget (ví dụ qua biến hay ký tự đại diện) đi qua; ở repo đã cài, lệnh hook không đọc rõ mà không nêu git, gh, `.claude` hay `.vibemaestro` cũng đi qua, để việc thường không bị chặn.
-- Ở repo đã cài, một lệnh không chỉ đọc (`cp`, `mv`, `sed`…) nêu tên `.claude/` hay `.vibemaestro/` của repo bị chặn kể cả khi chỉ chép ra: đọc bằng `cat`.
+- Ở repo đã cài, một lệnh không chỉ đọc (`cp`, `mv`, `sed`, cả `git log -- .claude`) nêu tên `.claude/` hay `.vibemaestro/` của repo bị chặn kể cả khi chỉ chép ra hay chỉ xem: đọc bằng `cat`.
+- Phần giữ `.claude/` và `.vibemaestro/` chặn nhầm lẫn, không chặn người cố ý: chương trình tự tính đường dẫn (`find … -delete`, `xargs rm`, `tar -x`, `unzip`, `rsync`, `git apply`, `git rm -r .`), symlink tạo rồi dùng ngay trong cùng lệnh, hay lệnh hook không đọc rõ vẫn đổi được chúng. Lưới sau: PR chạm các thư mục đó luôn phải chờ IT duyệt.
 - Phần chặn merge và đẩy theo dấu `.vibemaestro/it-support.json` trong thư mục đang làm: xoá dấu, chuyển sang nhánh không có dấu, hay đẩy từ một bản clone khác không có dấu thì phần này không chạy.
 - Trong repo IT đã cài, một lệnh có nhắc git mà nối với script Python có chữ như `token`, `http`, `request` bị coi là không rõ: chạy script riêng, không nối với lệnh git.
 - Trên Windows, hook xét tool Bash (chạy qua Git Bash), không xét tool PowerShell riêng.
