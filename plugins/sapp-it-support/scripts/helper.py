@@ -5,7 +5,8 @@ a program and never opens the network: every Git and GitHub write is a plain com
   sh <plugin>/scripts/py.sh helper.py <command> [options]
 
   info        --root R [--remote-head origin/main] [--origin URL]
-                                                         language, main branch, GitHub repo, IT contact and reviewers
+                                                         language, main branch, GitHub repo, IT contact and reviewers,
+                                                         and the scratch folder T (made here: the agent never runs mkdir)
   save        --root R --branch B --main M --status F [--prs F]
                                                          nothing | conflict | commit-here | new-branch <why>
   branch-name --topic T                                  a new branch name: work/<date>-<time>-<topic>
@@ -25,6 +26,7 @@ import argparse
 import datetime
 import os
 import re
+import stat
 import sys
 import unicodedata
 
@@ -33,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import itlib  # noqa: E402
 
 MARK = "<!-- it-support:called-it -->"
+SCRATCH = "sapp-it-support"  # T = `git rev-parse --git-path sapp-it-support`, the only place hook.py lets the agent write in .git
 
 M = {
     "vi": {
@@ -65,6 +68,7 @@ M = {
         "secret_report": "Dừng lại: đừng xoá, đừng sửa lịch sử, đừng gửi thêm gì lên. Nhắn IT ngay qua %s: nói repo nào, file "
                          "nào, và thứ đã lộ (mật khẩu, khoá, hay dữ liệu khách hàng). IT sẽ thu hồi khoá và dọn lịch sử đúng cách.",
         "bad_input": "Không đọc được kết quả của lệnh trước (%s). Nói \"kiểm tra lỗi\" hoặc nhắn IT qua %s.",
+        "no_scratch": "Repo này có kiểu thư mục Git mà trợ lý chưa làm được (%s). Nhắn IT qua %s.",
         "it": "IT",
     },
     "en": {
@@ -99,6 +103,7 @@ M = {
                          "repo, which file, and what leaked (password, key or customer data). IT revokes keys and cleans "
                          "history properly.",
         "bad_input": "Could not read the previous command's output (%s). Say \"check what is wrong\" or message IT via %s.",
+        "no_scratch": "This repo has a Git folder layout the assistant cannot work in (%s). Message IT via %s.",
         "it": "IT",
     },
 }
@@ -106,6 +111,59 @@ M = {
 
 class BadInput(Exception):
     pass
+
+
+class NoScratch(BadInput):
+    pass
+
+
+def scratch(root):
+    """The agent's scratch folder T, absolute, made (0700) when missing: <R>/.git/sapp-it-support, or in a worktree
+    <main>/.git/worktrees/<name>/sapp-it-support, the same folder `git rev-parse --git-path sapp-it-support` names and the only
+    layouts hook.py takes as scratch. Never through a link: not <R>/.git, not T; no other layout (submodule, a gitdir elsewhere)."""
+    dot = os.path.join(root, ".git")
+    if os.path.islink(dot):
+        raise NoScratch(".git is a link")
+    if os.path.isdir(dot):
+        gitdir, shape = dot, [".git"]
+    elif os.path.isfile(dot):
+        with open(dot, encoding="utf-8", errors="replace") as f:
+            line = f.readline().strip()
+        if not line.startswith("gitdir:"):
+            raise NoScratch(".git file")
+        gitdir, shape = os.path.join(root, line[len("gitdir:"):].strip()), [".git", "worktrees", None]
+    else:
+        raise NoScratch("no .git")
+    for form in (os.path.normpath(gitdir), os.path.realpath(gitdir)):
+        tail = form.replace("\\", "/").split("/")[-len(shape):]
+        if len(tail) != len(shape) or any(want is not None and got != want for got, want in zip(tail, shape)) or "" in tail:
+            raise NoScratch("gitdir " + os.path.basename(form))
+    gitdir = os.path.normpath(gitdir)
+    if os.path.islink(gitdir) or not os.path.isdir(gitdir):
+        raise NoScratch("gitdir is no folder")
+    t = os.path.join(gitdir, SCRATCH)
+    try:
+        os.mkdir(t, 0o700)  # does not follow a link at t: an existing link fails here and is refused below
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise NoScratch(e.__class__.__name__)
+    if not stat.S_ISDIR(os.lstat(t).st_mode):
+        raise NoScratch(SCRATCH + " is no folder")
+    return t
+
+
+def write(root, path, text):
+    """Write a file the agent named (in T), making T first when it is missing; never through a link at the file."""
+    if not os.path.isdir(os.path.dirname(os.path.abspath(path))):
+        scratch(root)
+    try:
+        # shortcut: Windows has no O_NOFOLLOW, so a link planted in T is followed there; hook.py still checks each path named
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as e:
+        raise BadInput("%s (%s)" % (os.path.basename(path), e.__class__.__name__))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 def read(path):
@@ -197,7 +255,8 @@ class Helper:
     def info(self, a):
         main = self.cfg["default_branch"] or (a.remote_head or "").strip().split("/", 1)[-1] or "main"
         return "\n".join(["marked: %s" % ("yes" if self.cfg["marked"] else "no"), "language: %s" % self.lang,
-                          "main: %s" % main, "repo: %s" % itlib.repo_of(a.origin), "it_contact: %s" % self.cfg["it_contact"], "it_reviewers: %s" % self.who()])
+                          "main: %s" % main, "repo: %s" % itlib.repo_of(a.origin), "it_contact: %s" % self.cfg["it_contact"], "it_reviewers: %s" % self.who(),
+                          "scratch: %s" % scratch(self.root)])
 
     def save(self, a):
         ch = parse_status(read(a.status))
@@ -228,8 +287,7 @@ class Helper:
         hits = self.hits(paths_of(read(a.paths)))
         body = self.t("pr_body", a.summary.strip() or "-", "x" if hits else " ", ", ".join(hits[:10]) or "-",
                       " " if hits else "x")
-        with open(a.body_out, "w", encoding="utf-8") as f:
-            f.write(body)
+        write(self.root, a.body_out, body)
         if not hits:
             return self.out("normal", "normal")
         if a.comment_out:
@@ -238,8 +296,7 @@ class Helper:
                            "\n".join(hits[:20]))
 
     def write_comment(self, path, hits):
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(MARK + "\n" + self.t("it_comment", self.who(), ", ".join(hits[:10])) + "\n")
+        write(self.root, path, MARK + "\n" + self.t("it_comment", self.who(), ", ".join(hits[:10])) + "\n")
 
     def merge_plan(self, a):
         v = read_json(a.view)
@@ -320,7 +377,7 @@ def main(argv):
         print(getattr(h, a.cmd.replace("-", "_"))(a))
         return 0
     except BadInput as e:
-        print("bad-input\nsay: " + h.t("bad_input", e, h.cfg["it_contact"]))
+        print("bad-input\nsay: " + h.t("no_scratch" if isinstance(e, NoScratch) else "bad_input", e, h.cfg["it_contact"]))
         return 2
 
 

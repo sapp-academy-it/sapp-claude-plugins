@@ -74,7 +74,8 @@ class Info(HelperCase):
         self.write(".vibemaestro/it-support.json", json.dumps(dict(support.marker(), default_branch=None)))
         self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/trunk", "--origin", support.ORIGIN_URL),
                          "marked: yes\nlanguage: vi\nmain: trunk\nrepo: hoasen-demo/sales-agents\n"
-                         "it_contact: nhóm chat \"IT hỗ trợ\"\nit_reviewers: @it-reviewer-1 @hoasen-demo/it")
+                         "it_contact: nhóm chat \"IT hỗ trợ\"\nit_reviewers: @it-reviewer-1 @hoasen-demo/it\n"
+                         "scratch: " + os.path.join(self.repo, ".git", "sapp-it-support"))
 
     def test_the_repo_comes_from_every_origin_form_and_nothing_else(self):
         for url, repo in (("git@github.com:hoasen-demo/sales-agents.git", "hoasen-demo/sales-agents"),
@@ -92,12 +93,107 @@ class Info(HelperCase):
         self.assertIn("main: main", self.ok("info", "--root", self.repo, "--remote-head", ""))
 
 
+class Scratch(HelperCase):
+    """The helper makes the scratch folder T itself (the agent never runs mkdir), only where git and hook.py put it, never
+    through a link."""
+
+    def git_path(self, root):
+        p = subprocess.run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-path", "sapp-it-support"],
+                           capture_output=True, text=True)
+        if p.returncode:
+            self.skipTest("git older than 2.31 has no --path-format")
+        return p.stdout.strip()
+
+    def scratch_of(self, root):
+        return self.ok("info", "--root", root).splitlines()[-1]
+
+    def refused(self, root, *args):
+        rc, out, _ = self.run_helper(*(args or ("info", "--root", root)))
+        self.assertEqual((rc, out.splitlines()[0]), (2, "bad-input"), out)
+        self.assertRegex(out, r"\nsay: .*[Nn]hắn IT qua ")
+        return out
+
+    def test_info_makes_t_where_git_names_it_and_runs_again(self):
+        t = self.git_path(self.repo)
+        self.assertFalse(os.path.exists(t))
+        self.assertEqual(self.scratch_of(self.repo), "scratch: " + t)
+        self.assertTrue(os.path.isdir(t))
+        self.assertEqual(os.stat(t).st_mode & 0o077, 0)
+        self.assertEqual(self.scratch_of(self.repo), "scratch: " + t)
+
+    def test_a_worktree_gets_its_own_t(self):
+        wt = os.path.join(self.tmp, "wt")
+        support.git(self.repo, "worktree", "add", "-q", "-b", "work/wt", wt)
+        t = self.git_path(wt)
+        self.assertEqual(t, os.path.join(self.repo, ".git", "worktrees", "wt", "sapp-it-support"))
+        self.assertEqual(self.scratch_of(wt), "scratch: " + t)
+        self.assertTrue(os.path.isdir(t))
+
+    def test_a_link_at_t_is_refused_and_its_target_untouched(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        for target in (outside, os.path.join(self.repo, ".git", "hooks")):
+            link = os.path.join(self.repo, ".git", "sapp-it-support")
+            os.symlink(target, link)
+            before = sorted(os.listdir(target))
+            self.refused(self.repo)
+            self.refused(self.repo, "prepare-pr", "--root", self.repo, "--paths", self.put("paths", ""), "--summary", "x",
+                         "--body-out", os.path.join(self.repo, ".git", "nothing-here", "body.md"))
+            self.assertEqual(sorted(os.listdir(target)), before)
+            os.remove(link)
+
+    def test_t_as_a_file_is_refused(self):
+        self.write(".git/sapp-it-support", "x")
+        self.refused(self.repo)
+
+    def test_a_linked_dot_git_is_refused(self):
+        real = os.path.join(self.tmp, "real")
+        os.rename(os.path.join(self.repo, ".git"), os.path.join(real + ".git"))
+        os.symlink(real + ".git", os.path.join(self.repo, ".git"))
+        self.refused(self.repo)
+        self.assertFalse(os.path.exists(os.path.join(real + ".git", "sapp-it-support")))
+
+    def test_a_gitdir_file_outside_the_worktree_shape_is_refused(self):
+        os.makedirs(os.path.join(self.tmp, "x"))
+        os.makedirs(os.path.join(self.repo, ".git", "modules", "sub"))
+        for gitdir in ("../x", "../../x", os.path.join(self.repo, ".git", "modules", "sub"),
+                       os.path.join(self.repo, ".git", "worktrees", "..", "..", "..", "x"), "", "/"):
+            other = os.path.join(self.tmp, "other")
+            os.makedirs(other, exist_ok=True)
+            with open(os.path.join(other, ".git"), "w") as f:
+                f.write("gitdir: %s\n" % gitdir)
+            self.refused(other)
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "x")), [])
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "modules", "sub", "sapp-it-support")))
+
+    def test_no_repo_is_refused(self):
+        self.refused(self.t)
+        self.assertEqual(os.listdir(self.t), [])
+
+    def test_prepare_pr_makes_t_before_writing(self):
+        body = os.path.join(self.repo, ".git", "sapp-it-support", "body.md")
+        self.ok("prepare-pr", "--root", self.repo, "--paths", self.put("paths", "README.md\0"), "--summary", "x",
+                "--body-out", body)
+        with open(body, encoding="utf-8") as f:
+            self.assertTrue(f.read().startswith("## Việc này làm gì\n\nx\n"))
+
+    def test_a_link_at_the_body_file_is_not_followed(self):
+        t = self.scratch_of(self.repo)[len("scratch: "):]
+        victim = self.put("victim", "keep\n")
+        os.symlink(victim, os.path.join(t, "body.md"))
+        self.refused(self.repo, "prepare-pr", "--root", self.repo, "--paths", self.put("paths", ""), "--summary", "x",
+                     "--body-out", os.path.join(t, "body.md"))
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep\n")
+
+
 class Unmarked(HelperCase):
     MARKED = False
 
     def test_info_uses_the_defaults(self):
         self.assertEqual(self.ok("info", "--root", self.repo, "--remote-head", "origin/main"),
-                         "marked: no\nlanguage: vi\nmain: main\nrepo: \nit_contact: kênh liên hệ nội bộ của IT\nit_reviewers: IT")
+                         "marked: no\nlanguage: vi\nmain: main\nrepo: \nit_contact: kênh liên hệ nội bộ của IT\nit_reviewers: IT\n"
+                         "scratch: " + os.path.join(self.repo, ".git", "sapp-it-support"))
 
     def test_the_floor_still_sends_a_pr_to_it(self):
         support.git(self.repo, "switch", "-q", "-c", "work/x")
