@@ -1,6 +1,6 @@
 # sapp-claude-plugins
 
-Kho plugin Claude Code của SAPP Academy. Kho này là một marketplace tên `sapp`, có hai plugin: `sapp-mod` (giao diện) và `sapp-it-support` (hỗ trợ Git và GitHub).
+Kho plugin Claude Code của SAPP Academy. Kho này là một marketplace tên `sapp`, có ba plugin: `sapp-mod` (giao diện), `sapp-it-support` (hỗ trợ Git và GitHub) và `sapp-session` (đặt tên phiên, đo token theo phiên).
 
 Tạo bởi SAPP IT Department, © 2026.
 
@@ -81,6 +81,63 @@ Giới hạn:
 
 Hợp đồng giữa plugin và bộ cài của IT (file dấu, vùng cần IT duyệt): [`plugins/sapp-it-support/references/contract.md`](plugins/sapp-it-support/references/contract.md).
 
+## sapp-session
+
+`sapp-session` giúp tổ chức xem danh sách các phiên làm việc với Claude Code, mỗi phiên có tên do người dùng đặt và số token của phiên đó.
+
+**Người dùng thấy gì.** Khi một phiên bắt đầu mà chưa có tên, Claude Code hiện một câu nhắc, mỗi phiên một lần (không nhắc ở mỗi câu hỏi; phiên đã có tên thì không thấy gì):
+
+> Phiên này chưa có tên. Đặt tên để SAPP thống kê theo phiên: gõ /rename <tên> (dòng lệnh) hoặc đổi tên phiên trong Claude Code desktop.
+
+Cách đặt tên phiên:
+
+- mở phiên mới có sẵn tên: `claude -n "Báo cáo tháng 12"`;
+- trong phiên: `/rename Báo cáo tháng 12`;
+- trong danh sách phiên (`claude --resume`): chọn phiên rồi bấm Ctrl+R;
+- trong Claude Code desktop: đổi tên phiên ở danh sách phiên.
+
+Tên tự sinh của Claude Code không được tính; chỉ tên bạn đặt.
+
+**Plugin gửi gì, đi đâu.** Khi phiên có tên mới (đặt lần đầu hay đổi tên), plugin gửi **một** bản ghi log OTLP/HTTP JSON tới endpoint quản trị tổ chức đặt, với đúng ba thuộc tính:
+
+| Thuộc tính | Giá trị |
+| :--- | :--- |
+| `event.name` | `sapp.session_title` |
+| `session.id` | mã phiên của Claude Code (cùng mã có trên mọi bản ghi telemetry của phiên) |
+| `session.title` | tên phiên: bỏ ký tự điều khiển, tối đa 120 ký tự |
+
+Không gửi gì khác: không nội dung câu hỏi, không đường dẫn, tên tệp, thư mục hay email. Kho telemetry ghép tên với người dùng và số token qua `session.id`. Giữ nguyên tên thì không gửi lại. Gửi chạy nền nên câu hỏi không phải chờ mạng; lỗi mạng hay endpoint lỗi thì im lặng, thử lại sau ít nhất 10 phút ở câu hỏi kế tiếp. Plugin không chứa secret nào: endpoint và header do tổ chức đặt.
+
+**Quản trị làm một lần.** Claude Code không chuyển các biến `OTEL_*` cho hook, nên plugin không dùng được cấu hình OpenTelemetry đang có. Quản trị đặt hai tuỳ chọn của plugin trong managed settings (cùng chỗ với đoạn ở mục "Cài cho cả tổ chức"):
+
+```json
+{
+  "enabledPlugins": { "sapp-session@sapp": true },
+  "pluginConfigs": {
+    "sapp-session@sapp": {
+      "options": {
+        "logs_endpoint": "https://<endpoint OTLP của tổ chức>/v1/logs",
+        "logs_headers": "Authorization=Bearer%20<token>,X-Axiom-Dataset=claude-session-titles"
+      }
+    }
+  }
+}
+```
+
+- `logs_endpoint`: URL đầy đủ tới đường logs `/v1/logs`, phải là `https://`. Plugin gửi OTLP/HTTP JSON, không gửi gRPC.
+- `logs_headers`: cùng dạng `OTEL_EXPORTER_OTLP_HEADERS`: `khoá=giá trị`, cách nhau bằng dấu phẩy, giá trị mã hoá phần trăm (khoảng trắng là `%20`).
+- Dùng một token Axiom **chỉ có quyền ingest vào đúng một dataset** riêng cho tên phiên; đừng dùng lại token OTel chung. Tên dataset là tham số của tổ chức (đặt trong header `X-Axiom-Dataset`); gợi ý `claude-session-titles`.
+- Repository không ghi đè được hai tuỳ chọn này (Claude Code bỏ qua `pluginConfigs` ở cấp project).
+- Chưa đặt `logs_endpoint` thì plugin chỉ nhắc đặt tên, không gửi gì và không báo lỗi.
+
+**Tắt.** Người dùng: `/plugin`, chọn `sapp-session`, Disable (khi tổ chức không bắt buộc). Tổ chức: bỏ `pluginConfigs` để dừng gửi mà vẫn nhắc, hoặc đặt `"sapp-session@sapp": false` để tắt hẳn.
+
+Giới hạn:
+
+- Cần Python 3.9 trở lên (`python3`, `python` hay `py -3`). Máy không có Python thì không nhắc và không gửi, phiên vẫn chạy bình thường.
+- Đã đo trên Claude Code 2.1.290 và 2.1.332 (dòng lệnh, Linux): hook nhận tên phiên, tuỳ chọn trong `pluginConfigs` tới hook, bản ghi gửi đúng một lần. Chưa đo: Claude Code desktop và Cowork; managed settings đặt qua Admin Console của claude.ai có chuyển `pluginConfigs` tới máy hay không; khi tổ chức chưa đặt tuỳ chọn, Claude Code có hỏi người dùng giá trị khi bật plugin hay không; endpoint Axiom của tổ chức nhận OTLP/HTTP JSON (theo tài liệu Axiom là có).
+- Python bản python.org trên macOS có thể thiếu chứng chỉ gốc (`Install Certificates.command`): khi đó gửi lỗi im lặng.
+
 ## Cài cho một người
 
 Trong Claude Code:
@@ -147,6 +204,7 @@ Mở một issue tại https://github.com/sapp-academy-it/sapp-claude-plugins/is
 ```text
 npm test                    # node --test, không cần mạng
 python3 -m unittest discover -s plugins/sapp-it-support/test -t plugins/sapp-it-support/test   # test của sapp-it-support
+python3 -m unittest discover -s plugins/sapp-session/test -t plugins/sapp-session/test         # test của sapp-session
 npm run build:scene         # sinh lại các cảnh pixel từ sprite
 npm run build:guide         # chép SKILL.md vào hooks/guide.js (sửa SKILL.md xong phải chạy)
 npm run preview             # dựng lại preview.png

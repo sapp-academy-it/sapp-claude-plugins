@@ -37,7 +37,7 @@ Intent: kb/intent/2026-12-15-sc-session-name.md
 **Bản ghi OTLP** (đối chiếu spec OTLP/HTTP JSON khi viết code, ghi kết quả vào PR):
 `resourceLogs[0].resource.attributes = [service.name="sapp-session"]`, `scopeLogs[0].scope = {name: "sapp-session", version}`, một `logRecord`: `timeUnixNano` (chuỗi), `severityNumber` 9, `severityText` "INFO", `body.stringValue` "sapp.session_title", `attributes` = `event.name`="sapp.session_title", `session.id`, `session.title`. Tên: bỏ ký tự nhóm Unicode Cc, Cf, Cs; cắt khoảng trắng hai đầu; tối đa 120 ký tự.
 
-**Trạng thái** "đã nhắc / đã gửi tên nào": `${CLAUDE_PLUGIN_DATA}/state.json`, theo mã phiên lưu cờ đã nhắc, sha256 của tên đã gửi, mốc thử lại; giữ 500 phiên gần nhất; ghi qua tệp tạm rồi đổi tên.
+**Trạng thái** "đã nhắc / đã gửi tên nào": một tệp mỗi phiên `${CLAUDE_PLUGIN_DATA}/sessions/<session_id>.json` (cờ đã nhắc, sha256 của tên đã gửi, tên lỗi và mốc thử lại), ghi qua tệp tạm rồi đổi tên; tệp cũ hơn 30 ngày bị xoá khi nhắc. Tên được đánh dấu đã gửi trước khi POST (gỡ dấu nếu lỗi), để hai prompt liền nhau không gửi trùng. (Khi code: đổi từ một `state.json` chung sang một tệp mỗi phiên, để các phiên chạy song song không ghi đè nhau.)
 
 **Điểm tài liệu đã kiểm** (đọc trang docs ngày 15/12, và đo bằng Claude Code 2.1.290 và 2.1.332 trên máy sandbox):
 - Đặt tên bằng `claude -n`, `/rename`, Ctrl+R: đúng (sessions.md). App desktop: docs không mô tả thao tác; chưa kiểm.
@@ -62,7 +62,6 @@ Intent: kb/intent/2026-12-15-sc-session-name.md
 
 ## Cần làm rõ
 
-1. **Kênh lấy endpoint và header (thay cho biến OTEL không tới được hook).** Đề xuất (a): plugin khai báo `userConfig` gồm `logs_endpoint` (URL đầy đủ tới `/v1/logs`) và `logs_headers` (cùng dạng `OTEL_EXPORTER_OTLP_HEADERS`, đánh dấu `sensitive` để không hiện trong `/config`); tổ chức đặt hai giá trị này trong managed settings ở `pluginConfigs["sapp-session@sapp"]`, cùng giá trị đang dùng cho OTel. Chưa đặt thì plugin chỉ nhắc, không gửi. Phương án khác: (b) đọc khối `env` của tệp `managed-settings.json` trên đĩa: chỉ chạy khi tổ chức phát cấu hình bằng tệp/MDM, không chạy với cấu hình từ Admin Console; (c) bỏ phần gửi. Lý do chọn (a): đúng một kênh được docs hỗ trợ, repository không ghi đè được, đã đo tới hook. Việc đặt `pluginConfigs` là thay đổi cấu hình tổ chức, ngoài phạm vi PR này: chủ hay IT làm; README ghi mẫu. Rủi ro còn lại cần máy thật: `userConfig` có thể bật hộp thoại hỏi giá trị khi plugin được bật nếu tổ chức chưa đặt sẵn.
-2. **Endpoint nhận JSON.** Bản ghi gửi dạng OTLP/HTTP JSON (`Content-Type: application/json`). Cần tổ chức xác nhận endpoint đang dùng (Axiom) nhận http/json; gRPC thì không gửi được. Đề xuất: giữ JSON, không thêm protobuf (cần thư viện ngoài).
-3. **CI.** `.github/**` cần hỏi trước. Đề xuất thêm vào `ci.yml` một dòng chạy test `plugins/sapp-session/test` trong job Python (đỏ khi 0 test) và một bước `claude plugin validate plugins/sapp-session`. Không có thì test chỉ chạy tay và output dán vào PR.
-4. **Ghi chú APL** đặt ở `kb/notes/2026-12-15-sapp-session-apl.md` (kb chưa có thư mục ghi chú; đề xuất tạo).
+Đã trả lời (coordinator, 15/12): (1) chọn (a) `userConfig` + `pluginConfigs` ở managed settings; README ghi việc quản trị làm một lần, khuyên token Axiom chỉ ingest vào một dataset riêng cho tên phiên, tên dataset là tham số (gợi ý `claude-session-titles`, header `X-Axiom-Dataset`); Admin Console có chuyển `pluginConfigs` hay không là giới hạn chưa đo. (2) OTLP/HTTP JSON tới `/v1/logs`, không gRPC; endpoint của SAPP chưa đo, máy thật kiểm. (3) được sửa `.github/workflows/ci.yml` chỉ để chạy test và validate plugin mới. (4) ghi chú APL ở `kb/notes/`.
+
+Còn lại cho máy thật: câu nhắc hiện ở Claude Code desktop và Cowork; hộp thoại `userConfig` khi tổ chức chưa đặt tuỳ chọn.

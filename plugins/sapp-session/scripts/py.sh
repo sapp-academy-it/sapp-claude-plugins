@@ -1,0 +1,20 @@
+#!/bin/sh
+# Runs session.py <mode> with the first Python 3.9+ that really runs: python3, python, then `py -3` (the Windows launcher). A
+# candidate that only prints a message (the Microsoft Store stub) fails the probe and is skipped. Fails silent: no Python, a crash
+# or any exit code becomes exit 0 with nothing on stderr, so the session never shows a hook error.
+dir=$(dirname "$0")
+mode=$1
+input=$(cat)
+if [ "$mode" = send ]; then
+  # runs on every prompt: start no Python unless the session has a custom title and the organisation set an endpoint
+  case "$input" in *'"session_title"'*) ;; *) exit 0 ;; esac
+  [ -n "$CLAUDE_PLUGIN_OPTION_LOGS_ENDPOINT" ] || exit 0
+fi
+for py in python3 python "py -3"; do
+  # $py is unquoted on purpose: "py -3" is a program and its argument
+  if $py -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' </dev/null >/dev/null 2>&1; then
+    printf '%s' "$input" | $py -I -B "$dir/session.py" "$mode" 2>/dev/null
+    exit 0
+  fi
+done
+exit 0

@@ -1,0 +1,52 @@
+---
+description: "Câu APL liệt kê phiên Claude Code kèm tên phiên (sapp-session) và tổng token mỗi phiên trong một khoảng thời gian; chưa chạy thử"
+---
+
+# Truy vấn Axiom: phiên, tên phiên, token mỗi phiên
+
+Spec: kb/specs/2026-12-15-sc-session-name.md
+
+**Chưa chạy thử**: người viết không có quyền vào Axiom. Lần chạy đầu cần kiểm tên trường thật (cách Axiom phẳng hoá thuộc tính
+OTLP có dấu chấm) và tên dataset tên phiên mà quản trị đã chọn.
+
+Dữ liệu:
+
+- Token: dataset `claude-logs`, bản ghi `api_request` của Claude Code (`attributes.event.name` = `api_request`), trường
+  `attributes.session.id`, `attributes.input_tokens`, `attributes.output_tokens`, `attributes.cache_read_tokens`,
+  `attributes.cache_creation_tokens`.
+- Tên phiên: dataset riêng do quản trị đặt (header `X-Axiom-Dataset`, gợi ý `claude-session-titles`), bản ghi của sapp-session
+  (`attributes.event.name` = `sapp.session_title`), trường `attributes.session.id`, `attributes.session.title`. Một phiên đổi tên
+  có nhiều bản ghi: lấy tên mới nhất.
+
+Đổi hai mốc thời gian (UTC) cho khoảng cần xem. Tên có thể được đặt trước khoảng đó, nên phần tên đọc lùi thêm 30 ngày.
+
+```kusto
+let t0 = datetime(2026-12-01T00:00:00Z);
+let t1 = datetime(2027-01-01T00:00:00Z);
+let titles = ['claude-session-titles']
+| where _time between ((t0 - 30d) .. t1)
+| where ['attributes.event.name'] == "sapp.session_title"
+| extend session_id = tostring(['attributes.session.id']), title = tostring(['attributes.session.title'])
+| summarize arg_max(_time, title) by session_id
+| project session_id, title;
+['claude-logs']
+| where _time between (t0 .. t1)
+| where ['attributes.event.name'] == "api_request"
+| extend session_id = tostring(['attributes.session.id'])
+| summarize first_seen = min(_time), last_seen = max(_time), requests = count(),
+    input_tokens = sum(tolong(['attributes.input_tokens'])),
+    output_tokens = sum(tolong(['attributes.output_tokens'])),
+    cache_read_tokens = sum(tolong(['attributes.cache_read_tokens'])),
+    cache_creation_tokens = sum(tolong(['attributes.cache_creation_tokens'])) by session_id
+| extend total_tokens = input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens
+| join kind=leftouter (titles) on session_id
+| project session_id, title, first_seen, last_seen, requests, input_tokens, output_tokens, cache_read_tokens,
+    cache_creation_tokens, total_tokens
+| order by total_tokens desc
+```
+
+Phiên không có tên thì cột `title` trống. Tổng số phiên và số phiên có tên: thêm vào cuối
+`| summarize sessions = count(), titled = countif(isnotempty(title)), tokens = sum(total_tokens)`.
+
+Người dùng của phiên: thêm `user_email = take_any(tostring(['attributes.user.email']))` vào `summarize` của `claude-logs`
+(Claude Code gắn `user.email` lên mọi bản ghi khi người dùng đăng nhập bằng tài khoản tổ chức; sapp-session không gửi email).
