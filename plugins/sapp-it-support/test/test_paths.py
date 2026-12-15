@@ -95,44 +95,8 @@ class Globs(unittest.TestCase):
                     itlib.deny_globs(d)
 
 
-class Approval(unittest.TestCase):
-    def reviews(self):
-        return support.fixture_json("gh", "reviews-approved.json")
-
-    def test_the_real_approved_review_on_the_head_counts(self):
-        self.assertEqual(itlib.it_approved(self.reviews(), ["it-reviewer-1"], support.HEAD, "staff-an"), "it-reviewer-1")
-
-    def test_login_case_does_not_matter(self):
-        self.assertEqual(itlib.it_approved(self.reviews(), ["IT-Reviewer-1"], support.HEAD, "staff-an"), "it-reviewer-1")
-
-    def test_approval_on_an_older_commit_does_not_count(self):
-        self.assertIsNone(itlib.it_approved(self.reviews(), ["it-reviewer-1"], "f" * 40, "staff-an"))
-
-    def test_a_reviewer_who_is_not_it_does_not_count(self):
-        self.assertIsNone(itlib.it_approved(self.reviews(), ["it-reviewer-2"], support.HEAD, "staff-an"))
-
-    def test_the_author_approving_does_not_count(self):
-        self.assertIsNone(itlib.it_approved(self.reviews(), ["it-reviewer-1"], support.HEAD, "it-reviewer-1"))
-
-    def test_a_later_changes_requested_takes_the_approval_back(self):
-        r = self.reviews() + [dict(self.reviews()[0], id=9, state="CHANGES_REQUESTED", submitted_at="2026-11-25T00:00:00Z")]
-        self.assertIsNone(itlib.it_approved(r, ["it-reviewer-1"], support.HEAD, "staff-an"))
-
-    def test_a_dismissed_approval_does_not_count(self):
-        r = [dict(self.reviews()[0], state="DISMISSED")]
-        self.assertIsNone(itlib.it_approved(r, ["it-reviewer-1"], support.HEAD, "staff-an"))
-
-    def test_a_later_comment_does_not_take_the_approval_back(self):
-        r = self.reviews() + [dict(self.reviews()[0], id=9, state="COMMENTED", submitted_at="2026-11-25T00:00:00Z")]
-        self.assertEqual(itlib.it_approved(r, ["it-reviewer-1"], support.HEAD, "staff-an"), "it-reviewer-1")
-
-    def test_a_review_without_user_fails(self):
-        with self.assertRaises(itlib.Fail):
-            itlib.it_approved([{"state": "APPROVED"}], ["it-reviewer-1"], support.HEAD, "staff-an")
-
-
 class Marker(unittest.TestCase):
-    """The contract with layer 2 (references/contract.md): .vibemaestro/it-support.json at the git root."""
+    """The contract with IT's repo setup (references/contract.md): .vibemaestro/it-support.json at the git root."""
 
     def repo(self, raw=None, sdlc=None):
         d = tempfile.mkdtemp(prefix="marker-")
@@ -170,10 +134,9 @@ class Marker(unittest.TestCase):
         self.assertEqual(itlib.config(self.repo({"schema": 1, "extra_dangerous": ["a/{b}", "ok/**"]}))["extra_dangerous"],
                          ["ok/**"])
 
-    def test_only_logins_can_approve(self):
+    def test_a_bad_reviewer_handle_is_dropped(self):
         c = itlib.config(self.repo(support.marker(it_reviewers=["it-reviewer-1", "hoasen-demo/it", "bad handle!"])))
         self.assertEqual(c["it_reviewers"], ["it-reviewer-1", "hoasen-demo/it"])
-        self.assertEqual(itlib.logins(c), ["it-reviewer-1"])
 
     def test_dangerous_is_floor_plus_extra_plus_sdlc(self):
         d = self.repo(support.marker(), sdlc={"merge": {"deny_globs": ["reports/**", ".github/**"]}})
@@ -186,6 +149,23 @@ class PaginatedOutput(unittest.TestCase):
 
     def test_the_real_single_array_output_reads(self):
         self.assertEqual(len(itlib.json_values(support.fixture("gh", "files.json"))[0]), 57)
+
+
+class PatchSecret(unittest.TestCase):
+    TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+    def test_an_added_token_names_its_file(self):
+        text = "diff --git a/x y.txt b/x y.txt\n--- a/x y.txt\n+++ b/x y.txt\n@@ -1 +1 @@\n-a\n+key=%s\n" % self.TOKEN
+        self.assertEqual(itlib.patch_secret(text), ("token", "x y.txt"))
+
+    def test_a_removed_token_and_a_deleted_secret_file_pass(self):
+        text = ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-key=%s\n+key=gone\n"
+                "diff --git a/.env b/.env\ndeleted file mode 100644\n--- a/.env\n+++ /dev/null\n@@ -1 +0,0 @@\n-A=1\n" % self.TOKEN)
+        self.assertIsNone(itlib.patch_secret(text))
+
+    def test_an_empty_secret_file_counts_by_name(self):
+        text = "diff --git a/k.pem b/k.pem\nnew file mode 100644\nindex 0000000..e69de29\n"
+        self.assertEqual(itlib.patch_secret(text), ("secret", "k.pem"))
 
 
 if __name__ == "__main__":

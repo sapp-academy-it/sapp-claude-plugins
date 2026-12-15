@@ -1,230 +1,133 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (matcher "Bash") of the sapp-it-support plugin, installed on every staff machine.
+"""PreToolUse hook of the sapp-it-support plugin: the hard rules, only in a repo whose root carries .vibemaestro/it-support.json
+(the marker IT's repo setup writes), for every Claude session, main or agent. Paths outside a marked repo are never judged.
 
-(a) In every repo: `git add`/`git stage`/`git commit` that would put a file looking like a secret, or one over 50 MB, into a commit
-    is blocked.
-(b) Only where the repo's git root holds .vibemaestro/it-support.json (the marker IT's repo setup writes), and for every call of
-    the it-support agent: no merge of a PR touching IT-review paths without an IT approval on its head; a push only as an explicit
-    refspec to a branch that is not the main branch (git config is never trusted to allow one); no force-push; no GitHub writes by
-    curl, nor by `gh api` beyond the REST spelling of the gh pr actions allowed here (REST_WRITES, on the origin repo only);
-    `git config` writes only for a few keys; no write into a `.git` folder or Claude Code's plugin folder (shell or Edit/Write),
-    except the agent's scratch folder in .git for its helper and gh; no indirect
-    command that mentions git/gh in a form this file cannot read exactly. The it-support agent may run only git, gh, the plugin's helper and a few read-only commands, and never merges a
-    PR that touches IT-review paths.
+H1 no push to the main branch (the marker's default_branch, plus main and master): git itself says where a push lands
+   (`git push --dry-run --porcelain` with the same arguments), so aliases, HEAD:main, push.default=upstream, remote.<r>.push and a
+   remote under another name or a URL all come out as the real target.
+H2 no force push, no deletion of a branch on GitHub (also by `gh pr merge -d` and `gh api` writes to git/refs, contents, merges).
+H3 a push stands alone in its call, with no -c, --config-env or variable before it: an earlier command could change the branch
+   or config after this check. Every other command may chain freely.
+H4 no write into the repo's own .claude/ (except .claude/worktrees/), .vibemaestro/ or .git/ by Edit/Write or by shell.
+H5 before `git commit` and `git push`: a scan of what is staged and of the commits a push sends, for text that looks like a secret.
+H6 Claude does not merge a PR that touches IT-review paths (`gh pr merge`, `gh api -X PUT …/pulls/N/merge`, an MCP
+   merge_pull_request tool); a merge pins the PR head it was checked at.
+H7 an unreadable marker (or one without default_branch) blocks every push; IT files stay protected.
 
-A Bash command that does not name git, gh, curl, wget or a web cmdlet passes at once. Exit 0 lets the call through; exit 2 blocks
-it, the reason on stderr (hook.py exits BLOCK_EXIT, which py.sh turns into 2). Fail open: bad input, a crash or a missing Python lets the call through, because this hook runs for
-everyone and must never stop work that has nothing to do with Git; the repo's own guard (layer 2) is the one that fails closed.
-Known limit: a program Claude writes and runs can still reach GitHub with the user's token. Python 3.9+, standard library only.
+A command this file cannot read exactly is blocked only when it names a push, a merge or GitHub refs. Exit 0 lets the call
+through silently; a block prints one Vietnamese line on stderr and exits BLOCK_EXIT (py.sh turns it into 2). The hook's own
+failure lets the call through, except for a call in a marked repo that names a push, a merge or an IT folder.
+Python 3.9+, standard library only.
 """
 import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import unicodedata
-import urllib.parse
 
 sys.dont_write_bytecode = True
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import itlib  # noqa: E402
 
-AGENTS = {"it-support", "sapp-it-support:it-support"}
-# Layer 1 (this plugin, every staff machine): a folder change the hook cannot resolve (cd $D) keeps the marking of the last folder
-# it knew. The repo's own copy of this guard (layer 2, installed only inside a marked repo, fail-closed) sets it to True: an
-# unknown folder then counts as marked.
-STRICT_UNKNOWN_DIR = False
-FILE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-SCRATCH = "sapp-it-support"  # the agent's scratch folder inside .git (git rev-parse --git-path sapp-it-support); git never reads it
-GH_TIMEOUT = 20
-
-# a command naming none of these words, as whole words (or glued to a short flag: fd -xgit) after quotes and escapes are dropped,
-# is not this hook's business
-MENTION = re.compile(r"(?<![a-z0-9])(?:-[a-z]*)?(?:git|gh|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)(?![a-z0-9])")
-STAGES = re.compile(r"(?<![a-z0-9])(?:add|stage|commit)(?![a-z0-9])")
-SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox", "pwsh", "powershell", "cmd", "csh", "tcsh"}
-INTERPRETERS = {"python", "python3", "py", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "osascript", "rscript", "lua",
-                "tclsh", "wish", "jshell", "groovy", "julia"}
-WEB = {"curl", "wget", "http", "https", "xh", "httpie", "aria2c", "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
-       "start-bitstransfer", "lwp-request", "fetch"}
-NEVER = {"eval", "source", ".", "alias", "unalias", "function", "trap", "enable", "hash", "sudo", "doas", "su", "runas",
-         "invoke-expression", "iex", "start-process", "saps", "invoke-command", "icm", "start-job", "watch", "parallel",
-         "script", "expect", "at", "batch", "crontab", "schtasks", "git-receive-pack", "git-upload-pack", "hub"}
-WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "time", "timeout", "nice", "stdbuf", "ionice", "chronic"}
-# shell words that open or close a compound command: the command proper comes after them (`if git push ...; then ...`)
-KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "select", "case", "esac", "in", "!",
-            "coproc", "{", "}", "[[", "]]"}
-# an add that also takes ignored files, or reads its list where the hook cannot see it
-FORCED = re.compile(r"(?<![a-z0-9])(?:add|stage)(?![a-z0-9])[^;&|\n]*(?:\s-[a-z]*f[a-z]*(?![a-z0-9])|--force|--pathspec-from-file)|"
-                    r"update-index")
 BLOCK_EXIT = 3  # py.sh turns it into 2; Python itself exits 2 when it cannot start a script, which must not block
-EXCLUDES = {"-not", "!", "-path", "-name", "-iname", "-wholename", "-ipath", "-prune", "--exclude", "--exclude-dir", "-x", "-E",
-            "--ignore", "-I"}  # the next word is a pattern to skip, not a file to write
-READ_ONLY = {"du", "fd", "cat", "head", "tail", "less", "more", "ls", "dir", "grep", "egrep", "fgrep", "rg", "wc", "file", "stat", "diff",
+FILE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+MCP_MERGE = re.compile(r"^mcp__.+__merge_pull_request$")
+TIMEOUT = 60
+CAP = 256 * 1024  # largest script file read
+
+# a command that runs its arguments as a command; its options are skipped
+WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "time", "timeout", "nice", "stdbuf", "ionice", "chronic", "sudo",
+            "doas", "setsid", "caffeinate", "unbuffer"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox", "pwsh", "powershell", "cmd", "csh", "tcsh"}
+INTERPRETERS = {"python", "python3", "py", "pypy", "pypy3", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua",
+                "osascript", "rscript", "tclsh", "julia", "groovy"}
+WEB = {"curl", "wget", "http", "https", "xh", "httpie", "invoke-webrequest", "iwr", "invoke-restmethod", "irm"}
+WEB_WRITE = re.compile(r"^(?:-X|--request|--method|-d|--data.*|--json|-F|--form.*|-T|--upload-file|--post-data|--post-file|"
+                       r"--body-data|--body-file|-Method|-Body|-InFile)(?:=.*)?$|^-[a-zA-Z]*[XdFT]")
+# programs whose path arguments are read, never written (H4 judges every other program's arguments)
+READ_ONLY = {"cat", "head", "tail", "less", "more", "ls", "dir", "grep", "egrep", "fgrep", "rg", "wc", "file", "stat", "diff",
              "cmp", "sha256sum", "sha1sum", "md5sum", "jq", "tree", "test", "[", "echo", "printf", "realpath", "readlink",
-             "basename", "dirname", "pwd", "true", "false"}
-AGENT_HEADS = READ_ONLY | {"git", "gh", "mkdir", "cd"}
-PY_MODULES = {"pytest", "unittest", "json.tool", "venv", "doctest", "py_compile", "compileall", "pip"}
-# programs that take a program's name as a word without running it (which git, brew install gh)
-LOOKUP = {"which", "where", "whereis", "type", "man", "pgrep", "brew", "winget", "choco", "scoop", "apt", "apt-get", "dnf",
-          "yum", "pacman", "port"}
-# git commands that are no alias: an unknown name in a repo without marker is screened for secrets first (an alias of add)
-GIT_OTHER = {"submodule", "bisect", "notes", "gc", "archive", "bundle", "format-patch", "am", "request-pull", "send-email",
-             "filter-branch", "replace", "sparse-checkout", "maintenance", "rerere", "gui", "citool", "instaweb", "mergetool",
-             "difftool", "p4", "svn", "repack", "prune-packed", "update-index", "hash-object", "commit-tree", "mktree",
-             "update-ref", "read-tree", "write-tree", "fast-import", "credential"}
-GIT_PROGRAMS = {"receive-pack", "upload-pack", "upload-archive", "send-pack", "fetch-pack", "http-push", "http-fetch",
-                "http-backend", "daemon", "shell", "imap-send", "quiltimport", "cvsserver", "cvsimport", "archimport"}
-PAGERS = {"less", "more", "most", "pg", "man"}  # +cmd, -P and --pager make them run a command
-WEB_WRITE = {"-X", "--request", "--method", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F",
-             "--form", "-T", "--upload-file", "-K", "--config", "--post-data", "--post-file", "--body-data", "--body-file",
-             "-Method", "-Body", "-InFile"}
-# words that let a program start another program, reach the network or GitHub, or decode hidden text; a data script has none
-SCRIPT_WORDS = ("gh", "git", "merge", "push", "subprocess", "system", "popen", "exec", "spawn", "child_process", "shell",
-                "eval", "b64", "base64", "codecs", "urllib", "request", "http", "socket", "github", "__import__",
-                "importlib", "getattr", "ctypes", "fetch", "token", "claude", "vibemaestro", "pty", "marshal", "pickle")
-SAFE_GIT = {"add", "blame", "branch", "checkout", "cherry-pick", "clean", "clone", "commit", "describe", "diff", "fetch", "grep",
-            "help", "init", "log", "ls-files", "ls-remote", "merge", "merge-base", "mv", "pull", "rebase", "reflog", "remote",
-            "reset", "restore", "revert", "rev-list", "rev-parse", "rm", "shortlog", "show", "stage", "stash", "status",
-            "ls-tree", "for-each-ref", "cherry", "count-objects", "var", "name-rev", "whatchanged", "range-diff", "apply",
-            "verify-commit", "verify-tag", "fsck",
-            "switch", "tag", "version", "worktree", "config", "check-ignore", "cat-file", "diff-tree", "symbolic-ref",
-            "show-ref", "lfs", "push"}
-GIT_RUNS = ("--upload-pack", "--receive-pack", "--exec", "--config", "--template", "--ext-diff", "--extcmd", "--tool")
-GIT_CONFIG_OK = {"user.name", "user.email", "pull.rebase", "push.autosetupremote", "init.defaultbranch", "core.autocrlf",
-                 "core.quotepath", "core.longpaths"}
-PUSH_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--porcelain", "-n", "--dry-run", "--progress",
-              "--no-progress", "--no-verify", "--verify", "--atomic", "--no-atomic"}
-CONFIG_MODIFIERS = {"--global", "--local", "--show-origin", "--show-scope", "--name-only", "-z", "--null", "--includes",
-                    "--no-includes", "--bool", "--int", "--path"}
-CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
-BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
-COMMIT_VALUE = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message", "-t", "--template",
-                "--author", "--date", "--fixup", "--squash", "--cleanup", "--trailer"}
-COMMIT_MORE = {"--all", "--include", "--only", "--interactive", "--patch", "--pathspec-from-file"}
-GH = {"pr": {"view", "list", "status", "checks", "diff", "create", "comment", "edit", "ready", "close", "reopen", "checkout",
-             "merge", "review"},
-      "issue": {"view", "list", "status", "create", "comment"}, "repo": {"view", "clone", "list"},
-      "auth": {"status", "login", "setup-git"}, "label": {"list", "create"}, "run": {"list", "view", "watch"},
-      "workflow": {"list", "view"}, "release": {"list", "view"}, "search": None, "browse": None, "status": None, "api": None}
-MERGE_VALUE = {"-R", "--repo", "--match-head-commit", "-b", "--body", "-t", "--subject", "-F", "--body-file", "-A",
+             "basename", "dirname", "pwd", "true", "false", "du", "which", "type", "whereis", "printenv", "date", "id",
+             "whoami", "uname", "cd", "pushd", "popd", "chdir", "set-location", "sl", "export", "set", "unset", "git", "gh"}
+FIND_ACTS = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "select", "case", "esac", "in", "!",
+            "coproc", "{", "}", "[[", "]]", "function"}
+GIT_KNOWN = {"add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "check-ignore", "checkout",
+             "cherry", "cherry-pick", "clean", "clone", "commit", "config", "count-objects", "describe", "diff", "diff-tree",
+             "fetch", "for-each-ref", "format-patch", "fsck", "gc", "grep", "help", "init", "log", "ls-files", "ls-remote",
+             "ls-tree", "merge", "merge-base", "mv", "name-rev", "notes", "pull", "push", "range-diff", "rebase", "reflog",
+             "remote", "repack", "replace", "reset", "restore", "rev-list", "rev-parse", "revert", "rm", "send-pack",
+             "http-push", "shortlog", "show", "show-ref", "sparse-checkout", "stage", "stash", "status", "submodule",
+             "subtree", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "var", "verify-commit", "verify-tag",
+             "version", "whatchanged", "worktree", "lfs", "maintenance", "rerere", "credential", "mergetool", "difftool"}
+# git commands whose path arguments land in the work tree (a checkout, a move, a new repo or config file there)
+GIT_WRITES = {"rm", "mv", "checkout", "restore", "init", "clone", "worktree", "config"}
+GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix"}
+PUSH_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress", "--no-verify",
+              "--verify", "--atomic", "--no-atomic", "--porcelain", "-n", "--dry-run", "--tags", "--follow-tags",
+              "--no-follow-tags", "--signed", "--no-signed", "--recurse-submodules=check", "--recurse-submodules=no"}
+PUSH_FORCE = re.compile(r"^(?:--force.*|--mirror|--all|--branches|--prune|--delete|-[a-zA-Z]*[fd][a-zA-Z]*)$")
+GH_TOPS = {"alias", "api", "attestation", "auth", "browse", "cache", "co", "codespace", "completion", "config", "extension",
+           "gist", "gpg-key", "issue", "label", "org", "pr", "project", "release", "repo", "ruleset", "run", "search",
+           "secret", "ssh-key", "status", "variable", "workflow", "agent-task", "copilot", "preview", "help", "version",
+           "accessibility"}
+MERGE_VALUE = {"-R", "--repo", "--match-head-commit", "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A",
                "--author-email"}
-MERGE_BOOL = {"-s", "--squash", "-m", "--merge", "-r", "--rebase", "-d", "--delete-branch"}
-API_VALUE = {"-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "--hostname", "-p", "--preview"}
-API_BOOL = {"--paginate", "--slurp", "-i", "--include", "--silent", "--verbose"}
-API_FIELD = {"-f", "-F", "--field", "--raw-field"}
-# (method, path after repos/<owner>/<name>/, fields): the REST spelling of gh pr create, gh pr comment, gh pr edit --add-label and
-# gh pr merge, which a cloud session needs (it has no GraphQL); every other gh api write stays blocked
-REST_WRITES = (("POST", r"pulls", {"title", "head", "base", "body"}),
-               ("POST", r"issues/\d+/comments", {"body"}),
-               ("POST", r"issues/\d+/labels", {"labels[]"}),
-               ("PUT", r"pulls/\d+/merge", {"merge_method", "sha"}))
+API_VALUE = {"-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "--hostname", "-p", "--preview",
+             "--input", "-f", "-F", "--field", "--raw-field"}
+API_REFS = re.compile(r"^repos/[^/]+/[^/]+/(?:git/refs|contents|merges|merge-upstream)(?:/|$)", re.I)
+API_MERGE = re.compile(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/merge/?$", re.I)
+# a push, a merge or a GitHub ref write named in text the hook cannot read as a command
+SENSITIVE = re.compile(r"(?<![\w-])(?:git\b.*\b(?:push|send-pack|http-push)|gh\b.*\bmerge|graphql)(?![\w-])|"
+                       r"(?<![\w-])(?:send-pack|http-push)(?![\w-])|pulls/[^\s]*/merge|git/refs|/merges\b", re.S)
+PUSH_WORD = re.compile(r"(?<![\w-])(?:push|send-pack|http-push|merge)(?![\w-])")
+IT_TEXT = re.compile(r"(?i)(?:^|[\s/\\'\"=(])\.(?:claude|vibemaestro|git)(?:[/\\\s'\")]|$)")
+SHORT = re.compile(r"^(?:claude|vibema|git)\w{0,2}~\d+$")  # a Windows 8.3 name of .claude, .vibemaestro or .git
+TOKENS = re.compile(r"[^\s'\"(),;=`]+")
 
 MSG = {
-    "vi": {
-        "token": "chưa lưu được vì file %s có chứa thứ trông như mật khẩu, khoá hay token. Xoá đoạn đó khỏi file (mật khẩu để ở "
-                 "chỗ khác, không để trong repo) rồi lưu lại. Nếu đã lỡ lên GitHub, nhắn IT ngay qua %s",
-        "token_cmd": "lệnh này có chứa thứ trông như mật khẩu, khoá hay token và sẽ lưu nó vào Git. Đừng ghi mật khẩu vào file "
-                     "trong repo; cần thì hỏi IT qua %s",
-        "push_flag": "lệnh đẩy có tuỳ chọn không được phép (%s); chỉ dùng git push -u origin <nhánh làm việc>",
-        "head": "Bị rào của IT chặn: ",
-        "unclear": "lệnh không rõ ràng, hãy viết lệnh thẳng (không biến, không lồng lệnh, không bí danh, không script tự viết). "
-                   "Muốn lưu việc hay gửi lên GitHub thì nói \"nhờ it-support lưu việc\" để agent it-support làm",
-        "unclear_why": " — chỗ không đọc được: %s",
-        "secret": "chưa lưu được vì file %s trông như có mật khẩu, khoá hay token. Đừng đưa file này lên GitHub: thêm tên nó vào "
-                  "file .gitignore (hoặc chuyển nó ra khỏi thư mục repo) rồi lưu lại. Nếu file này đã lỡ lên GitHub, nhắn IT "
-                  "ngay qua %s",
-        "big": "chưa lưu được vì file %s lớn hơn 50 MB, quá lớn để đưa lên GitHub. Để file ở chỗ khác (ổ chung, Google Drive), "
-               "thêm tên nó vào file .gitignore rồi lưu lại; cần thì hỏi IT qua %s",
-        "merge": "PR #%s chạm vùng cần IT duyệt (%s) mà chưa có người duyệt IT%s bấm Approve trên bản mới nhất. Không merge, "
-                 "không tìm đường khác: nhờ agent it-support gửi PR cho IT rồi làm việc khác trong lúc chờ",
-        "agent_merge": "PR #%s chạm vùng cần IT duyệt (%s): agent it-support không bao giờ merge PR này, kể cả khi IT đã "
-                       "Approve; IT sẽ merge",
-        "head_missing": "merge phải kèm --match-head-commit <sha của commit đầu PR>; agent it-support tự thêm",
-        "head_moved": "PR #%s vừa có commit mới (%s) khác commit đã kiểm; kiểm lại rồi mới merge",
-        "files": "PR #%s có %s file nhưng chỉ đọc được %s; nhờ IT merge PR này",
-        "push_main": "không đẩy thẳng lên nhánh chính (%s); nhờ agent it-support tạo PR",
-        "force": "không đẩy ép (force), không xoá hay đẩy hàng loạt nhánh (%s)",
-        "github_write": "không ghi lên GitHub bằng đường này (%s); việc GitHub đi qua agent it-support",
-        "push_plain": "viết rõ nhánh đích khi đẩy, dạng git push -u origin <tên nhánh làm việc> (%s); nhờ agent it-support gửi "
-                      "lên",
-        "push_remote": "remote %s có cấu hình đẩy riêng (mirror hay push), có thể đẩy nhầm lên nhánh chính; nhắn IT",
-        "no_default": "dấu IT của repo này thiếu default_branch nên chưa đẩy được; nhắn IT",
-        "config": "chỉ được đổi các cài đặt Git sau: %s (lệnh: %s); cần đổi cài đặt khác thì nhắn IT",
-        "git_dir": "không sửa trực tiếp thư mục .git (%s): đó là cấu hình riêng của Git; cần đổi gì thì nhắn IT",
-        "cache": "không sửa thư mục cài plugin của Claude Code (%s): Claude Code tự cài và cập nhật plugin; cần đổi gì thì nhắn IT",
-        "error": "rào của IT không kiểm được lệnh này (%s) nên chặn cho an toàn. Thử lại sau; nếu lặp lại, nhờ agent it-support "
-                 "kiểm tra lỗi hoặc nhắn IT",
-        "agent": "agent it-support chỉ chạy git, gh, script trợ giúp của plugin và vài lệnh chỉ đọc, viết thẳng (không biến, "
-                 "không lồng lệnh); lệnh này không được: %s",
-        "it": "IT",
-    },
-    "en": {
-        "token": "not saved: %s contains something that looks like a password, key or token. Remove it from the file (keep "
-                 "passwords outside the repo), then save again. If it already reached GitHub, message IT now via %s",
-        "token_cmd": "this command holds something that looks like a password, key or token and would save it into Git. Do not "
-                     "write passwords into repo files; ask IT via %s if needed",
-        "push_flag": "the push has an option that is not allowed (%s); use only git push -u origin <work branch>",
-        "head": "Blocked by the IT guard: ",
-        "unclear": "the command is not clear; write it plainly (no variables, no nested commands, no aliases, no ad-hoc scripts). "
-                   "To save or send work, say \"ask it-support to save my work\" and the it-support agent does it",
-        "unclear_why": " — could not read: %s",
-        "secret": "not saved: %s looks like it holds a password, key or token. Do not put it on GitHub: add its name to the "
-                  ".gitignore file (or move it out of the repo folder), then save again. If it already reached GitHub, message IT "
-                  "now via %s",
-        "big": "not saved: %s is over 50 MB, too big for GitHub. Keep it elsewhere (shared drive, Google Drive), add its name to "
-               ".gitignore, then save again; ask IT via %s if needed",
-        "merge": "PR #%s touches paths that need IT review (%s) and no IT reviewer%s approved its latest commit. Do not merge "
-                 "and do not look for another way: ask the it-support agent to send it to IT, then work on something else",
-        "agent_merge": "PR #%s touches paths that need IT review (%s): the it-support agent never merges it, even after an IT "
-                       "approval; IT merges it",
-        "head_missing": "a merge needs --match-head-commit <the PR head sha>; the it-support agent adds it",
-        "head_moved": "PR #%s got a new commit (%s) after the check; check again before merging",
-        "files": "PR #%s has %s files but only %s could be read; ask IT to merge it",
-        "push_main": "no direct push to the main branch (%s); ask the it-support agent to open a PR",
-        "force": "no force-push, no branch deletion or mass push (%s)",
-        "github_write": "no writes to GitHub this way (%s); GitHub work goes through the it-support agent",
-        "push_plain": "name the target branch when pushing, as git push -u origin <work branch> (%s); ask the it-support agent to "
-                      "send the work",
-        "push_remote": "remote %s has its own push setup (mirror or push), which may push to the main branch; message IT",
-        "no_default": "this repo's IT marker has no default_branch, so pushing is off; message IT",
-        "config": "only these Git settings may change: %s (command: %s); message IT for any other",
-        "git_dir": "the .git folder is not to be edited directly (%s): it is Git's own setup; message IT if something must change",
-        "cache": "Claude Code's plugin folder is not to be edited (%s): Claude Code installs and updates plugins itself; message IT "
-                 "if something must change",
-        "error": "the IT guard could not check this command (%s), so it blocks to stay safe. Try again later; if it repeats, ask "
-                 "the it-support agent to troubleshoot or message IT",
-        "agent": "the it-support agent runs only git, gh, the plugin's helper and a few read-only commands, written plainly (no "
-                 "variables, no nested commands); not allowed: %s",
-        "it": "IT",
-    },
+    "push_main": "không đẩy thẳng lên nhánh chính (%s); gửi việc qua PR (nói \"gửi lên\"), cần gì khác thì nhờ IT",
+    "force": "không đẩy ép và không xoá nhánh trên GitHub (%s); cần thì nhờ IT",
+    "push_flag": "lệnh đẩy có tuỳ chọn không được phép (%s); cần thì nhờ IT",
+    "push_alone": "lệnh git push phải đứng riêng trong một lần chạy, không kèm lệnh khác, -c hay biến môi trường (%s)",
+    "push_check": "không kiểm được lệnh đẩy này (%s) nên chưa đẩy; nếu lặp lại thì nhờ IT",
+    "no_default": "dấu IT của repo không đọc được hoặc thiếu default_branch nên mọi lệnh đẩy bị chặn; nhờ IT",
+    "it_files": "không sửa %s: đó là cấu hình IT của repo (.claude, .vibemaestro, .git); cần đổi thì nhờ IT",
+    "secret": "%s trông như file mật khẩu hay khoá nên chưa lưu hay gửi; bỏ nó ra (thêm vào .gitignore) rồi làm lại, lỡ đưa lên rồi thì nhắn IT qua %s",
+    "token": "%s có thứ trông như mật khẩu, khoá hay token nên chưa lưu hay gửi; xoá đoạn đó (đã lưu vào lịch sử thì nhờ IT gỡ) qua %s",
+    "merge_it": "PR #%s chạm vùng cần IT duyệt (%s): Claude không merge PR này, IT sẽ merge",
+    "merge_pin": "merge phải ghim commit đầu PR (--match-head-commit, hay trường sha) bằng đúng %s để chắc PR không đổi sau lúc kiểm",
+    "merge_check": "không kiểm được PR này (%s) nên chưa merge; nhờ IT",
+    "api_write": "không ghi nhánh trên GitHub qua API (%s); gửi việc qua PR, cần thì nhờ IT",
+    "unclear": "không đọc rõ lệnh có đẩy hay merge này (%s); cần thì nhờ IT",
+    "error": "rào IT gặp lỗi khi kiểm lệnh này nên chặn; nếu lặp lại thì nhờ IT",
 }
 
 
 class Block(Exception):
-    pass
+    def __init__(self, key, *args):
+        super().__init__(MSG[key] % args if args else MSG[key])
 
 
 class Unclear(Exception):
     pass
 
 
-def flat(cmd):
-    return re.sub(r"[\"'\\^`]", "", cmd).lower()
-
-
-def mentions(cmd):
-    return bool(MENTION.search(flat(cmd)))
-
-
-def run(args, cwd=None, timeout=GH_TIMEOUT):
-    """(rc, stdout, stderr); rc 127 when the program cannot start, 124 on timeout."""
+def run(args, cwd=None, env=None, limit=None):
+    """(rc, stdout, stderr) with stdin closed; rc 127 when the program cannot start, 124 on timeout. limit: read at most that
+    many bytes of stdout (a big diff), then stop the program."""
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout, stdin=subprocess.DEVNULL)
-        return p.returncode, p.stdout, p.stderr
+        if limit is None:
+            p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+            return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+        p = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
+        out = p.stdout.read(limit)
+        p.kill() if p.poll() is None else None
+        return p.wait(TIMEOUT), out.decode("utf-8", "replace"), ""
     except FileNotFoundError:
         return 127, "", "%s not found" % args[0]
     except subprocess.TimeoutExpired:
@@ -233,1069 +136,863 @@ def run(args, cwd=None, timeout=GH_TIMEOUT):
         return 126, "", str(e)
 
 
-def gh_json(args, cwd=None):
-    rc, out, err = run(["gh"] + args, cwd=cwd)
-    if rc != 0:
-        raise itlib.Fail("gh %s failed: %s" % (args[0], (err or out).strip()[:200]))
-    try:
-        vals = itlib.json_values(out)
-    except ValueError:
-        raise itlib.Fail("gh %s printed no JSON" % args[0])
-    if not vals:
-        raise itlib.Fail("gh %s printed nothing" % args[0])
-    return vals
+def flat(text):
+    return re.sub(r"[\"'\\^`]", "", text).lower()
 
 
-def gh_list(endpoint, cwd=None):
-    """Every item of a paginated REST list."""
-    items = []
-    for page in gh_json(["api", "--paginate", endpoint], cwd=cwd):
-        if not isinstance(page, list):
-            raise itlib.Fail("gh api %s did not print a list" % endpoint.split("?")[0])
-        items += page
-    return items
+def name_of(word):
+    return re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", os.path.basename(word.text.replace("\\", "/")).casefold())
 
 
-def pr_facts(selector, full, cwd=None):
-    """{number, repo, head, author, files, changed, reviews} of PR `selector` (a number, or the branch of its one open PR) of repo
-    `full` (owner/name), from the REST API only (renames carry their old path)."""
-    n = selector.lstrip("#")
-    if not re.match(r"^\d+$", n):
-        head = urllib.parse.quote("%s:%s" % (full.split("/")[0], selector), safe=":/")  # a & or = in the name stays in it
-        prs = gh_json(["api", "repos/%s/pulls?head=%s&state=open" % (full, head)], cwd=cwd)[0]
-        if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
-            raise itlib.Fail("no single open PR for branch %s" % selector)
-        n = str(prs[0].get("number"))
-    pull = gh_json(["api", "repos/%s/pulls/%s" % (full, n)], cwd=cwd)[0]
-    files = gh_list("repos/%s/pulls/%s/files?per_page=100" % (full, n), cwd=cwd)
-    reviews = gh_list("repos/%s/pulls/%s/reviews?per_page=100" % (full, n), cwd=cwd)
-    try:
-        return {"number": int(n), "repo": full, "head": pull["head"]["sha"], "author": pull["user"]["login"],
-                "changed": pull["changed_files"], "files": files, "reviews": reviews}
-    except (KeyError, TypeError):
-        raise itlib.Fail("the PR's API answer lacks a field")
+def marked_roots(path):
+    """Every folder at or above path holding both a .git entry and the IT marker."""
+    out, cur = [], path
+    while True:
+        if os.path.lexists(os.path.join(cur, ".git")) and itlib.marked(cur):
+            out.append(cur)
+        up = os.path.dirname(cur)
+        if up == cur:
+            return out
+        cur = up
 
 
-def dry_run_paths(out):
-    """The files `git add --dry-run` lists as added (`add '<root-relative path>'`, unquoted), or None on a line it cannot read."""
-    paths = []
-    for line in out.splitlines():
-        m = re.match(r"^(add|remove) '(.*)'$", line)
-        if not m:
-            return None
-        if m.group(1) == "add":
-            paths.append(m.group(2))
-    return paths
+def repo_root(cwd):
+    """The nearest folder at or above cwd holding .git (what git takes as the work tree), or None."""
+    cur = cwd
+    while cur:
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return cur
+        up = os.path.dirname(cur)
+        cur = None if up == cur else up
+    return None
 
 
-def git_dirs(p, cwd):
-    """[(the folder holding the .git folder, the path parts after .git)], one per form of p (as written, and with links
-    resolved) that lies in a .git folder by name, by any case, with the trailing dots or spaces or `:stream` Windows drops, or by
-    an 8.3 name (GIT~1). Empty: p is outside every .git folder."""
-    full = os.path.expanduser(p)
-    full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
-    hits = []
-    for cand in (os.path.normpath(full), os.path.realpath(full)):
-        parts = cand.replace("\\", "/").split("/")
-        for k, seg in enumerate(parts):
-            n = unicodedata.normalize("NFC", seg).split(":")[0].rstrip(" .").casefold()
-            if n == ".git" or re.match(r"^git~\d", n):
-                hits.append(("/".join(parts[:k]) or "/", parts[k + 1:]))
-                break
-    return hits
+def protected(rel):
+    """rel (relative to a marked root) lies in .claude/ (except .claude/worktrees/), .vibemaestro/ or .git/, read the way a
+    case-insensitive or Windows file system reads it."""
+    segs = [unicodedata.normalize("NFC", s).split(":")[0].rstrip(" .").casefold()
+            for s in re.split(r"[\\/]", rel) if s not in ("", ".")]
+    if not segs:
+        return False
+    if segs[0] in (".git", ".vibemaestro") or SHORT.match(segs[0]):
+        return True
+    return segs[0] == ".claude" and segs[1:2] != ["worktrees"]
 
 
-def git_config_file(p, cwd):
-    """A Git config file outside the repo (~/.gitconfig, /etc/gitconfig, ~/.config/git/config or attributes): one line there
-    can make every later git command run a program."""
-    full = os.path.expanduser(p)
-    full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
-    for cand in (os.path.normpath(full), os.path.realpath(full)):
-        parts = [unicodedata.normalize("NFC", x).rstrip(" .").casefold() for x in cand.replace("\\", "/").split("/")]
-        if parts[-1] == ".gitconfig" or parts[-2:] == ["etc", "gitconfig"] or \
-                len(parts) > 2 and parts[-3] == ".config" and parts[-2] == "git" and parts[-1] in ("config", "attributes"):
-            return True
-    return False
+class Hook:
+    def __init__(self, d):
+        self.d, self.cwd = d, d.get("cwd")
+        self.cmds, self.pushes, self.commits, self.env = 0, [], [], {}
 
+    # ------------------------------------------------------------------ entry
 
-def scratch(hits):
-    """Every form lies in the agent's scratch folder in .git (or in .git/worktrees/<name>/), which git never reads."""
-    def one(hit):
-        after = [x.casefold() for x in hit[1] if x]
-        return after[:1] == [SCRATCH] or (len(after) >= 3 and after[0] == "worktrees" and after[2] == SCRATCH)
-    return bool(hits) and all(one(h) for h in hits)
+    def decide(self):
+        tool, ti = self.d.get("tool_name"), self.d.get("tool_input")
+        if not isinstance(ti, dict) or not isinstance(self.cwd, str) or not os.path.isabs(self.cwd):
+            return
+        if tool in FILE_TOOLS:
+            p = ti.get("file_path", ti.get("notebook_path"))
+            if isinstance(p, str) and p:
+                self.path(p, self.cwd)
+        elif tool == "Bash" and isinstance(ti.get("command"), str):
+            self.bash(ti["command"])
+        elif isinstance(tool, str) and MCP_MERGE.match(tool):
+            n = ti.get("pullNumber", ti.get("pull_number"))
+            if self.marked(self.cwd) and ti.get("owner") and ti.get("repo") and n is not None:
+                self.merge_check("%s/%s" % (ti["owner"], ti["repo"]), str(n), None, self.cwd, pin=False)
 
+    def marked(self, cwd):
+        root = repo_root(cwd or self.cwd)
+        return root if root and itlib.marked(root) else None
 
-def scratch_file(p, cwd):
-    """p lies in the agent's scratch folder both as written and with links resolved (a file a REST write may send)."""
-    hits = git_dirs(p, cwd)
-    return len(hits) == 2 and scratch(hits) and not git_config_file(p, cwd)
+    # ------------------------------------------------------------------ H4: paths
 
+    def path(self, p, cwd, destructive=False):
+        """Block when p, as written or with links resolved, lands in a marked repo's IT folders (destructive: or is the root)."""
+        full = os.path.expanduser(p)
+        if not os.path.isabs(full):
+            if cwd is None:  # a folder the hook could not follow
+                if IT_TEXT.search(" " + p) and self.marked(self.cwd):
+                    raise Block("it_files", p)
+                return
+            full = os.path.join(cwd, full)
+        for form in {os.path.normpath(full), os.path.realpath(full)}:
+            for root in marked_roots(form):
+                rel = os.path.relpath(form, root)
+                if protected(rel) or destructive and rel == ".":
+                    raise Block("it_files", p)
 
-def claude_dir():
-    return os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join("~", ".claude"))
+    def words_written(self, words, cwd, destructive=False):
+        for w in words:
+            text = w.text
+            if w.dynamic:
+                for var in ("HOME", "PWD"):
+                    val = os.path.expanduser("~") if var == "HOME" else (cwd or "")
+                    text = text.replace("${%s}" % var, val).replace("$" + var, val)
+                if "$" in text:
+                    if IT_TEXT.search(" " + text) and self.marked(cwd):
+                        raise Block("it_files", w.text)
+                    continue
+            for tok in TOKENS.findall(text):
+                if tok.startswith("-"):
+                    continue
+                cands = [tok]
+                if any(c in tok for c in "*?["):
+                    try:
+                        cands += glob.glob(tok if os.path.isabs(tok) or cwd is None else os.path.join(cwd, tok))
+                    except (OSError, ValueError, re.error):
+                        pass
+                for c in cands:
+                    self.path(c, cwd, destructive)
 
+    # ------------------------------------------------------------------ Bash
 
-def installed(full, f):
-    """full is the file f of a version of plugin sapp-it-support that Claude Code installed from marketplace sapp, both as written
-    and with links resolved: <config dir>/plugins/cache/sapp/sapp-it-support/<version>/scripts/f."""
-    base = os.path.join(claude_dir(), "plugins", "cache", "sapp", "sapp-it-support")
-    for p, b in ((os.path.normpath(full), os.path.normpath(base)), (os.path.realpath(full), os.path.realpath(base))):
+    def bash(self, cmd):
         try:
-            rel = os.path.relpath(p, b).replace("\\", "/").split("/")
-        except ValueError:  # another drive
-            return False
-        if len(rel) != 3 or rel[0] in (".", "..") or rel[1:] != ["scripts", f]:
-            return False
-    return os.path.isfile(full)
-
-
-def plugin_cache(p, cwd):
-    """p is, or leads to, where Claude Code installs marketplace sapp's plugins (the helper layer 2 trusts lives there): by name
-    (…/plugins/cache, …/plugins/cache/sapp/…) or, links resolved, the Claude config folder, its plugins and cache folders or
-    anything in cache/sapp. shortcut: a write into a folder above the config folder (cp -r x ~) is not seen; a program can
-    write there anyway (the known limit)."""
-    full = os.path.expanduser(p)
-    full = full if os.path.isabs(full) else os.path.join(cwd or os.sep, full)
-    for cand in (os.path.normpath(full), os.path.realpath(full)):
-        parts = [unicodedata.normalize("NFC", x).rstrip(" .").casefold() for x in cand.replace("\\", "/").split("/")]
-        if any(parts[k:k + 2] == ["plugins", "cache"] and parts[k + 2:k + 3] in ([], ["sapp"]) for k in range(len(parts))):
-            return True
-    conf = os.path.normcase(os.path.realpath(claude_dir()))
-    real = os.path.normcase(os.path.realpath(full))
-    zone = os.path.join(conf, "plugins", "cache")
-    return real in (conf, os.path.dirname(zone), zone) or real == os.path.join(zone, "sapp") or \
-        real.startswith(os.path.join(zone, "sapp") + os.sep)
-
-
-def nul_list(out):
-    return [p for p in out.split("\0") if p]
-
-
-class Guard:
-    def __init__(self, home=None, agent=False):
-        self.home, self.agent, self.lang, self.roots, self.seen_strict = home, agent, "vi", {}, False
-        self.alone, self.helper = True, None  # alone: the call is one simple command at every nesting level
-        self.chdir, self.last = None, None
-
-    def say(self, key, *args):
-        m = MSG[self.lang][key]
-        return m % args if args else m
-
-    def block(self, key, *args):
-        raise Block(self.say(key, *args))
-
-    # ---------------------------------------------------------------- entry
-
-    def decide(self, d):
-        """Raise Block to block; return to let the call through (also on any input this hook cannot read: fail open)."""
-        if not isinstance(d, dict) or d.get("tool_name") not in FILE_TOOLS | {"Bash"}:
-            return
-        ti, cwd = d.get("tool_input"), d.get("cwd")
-        if not isinstance(ti, dict) or not isinstance(cwd, str) or not os.path.isabs(cwd):
-            return
-        self.agent = d.get("agent_type") in AGENTS
-        if d["tool_name"] in FILE_TOOLS:
-            return self.file_tool(ti.get("file_path", ti.get("notebook_path")), cwd)
-        cmd = ti.get("command")
-        if not isinstance(cmd, str):
-            return
-        if not self.agent and not mentions(cmd):
-            return
-        self.home = cwd
-        self.lang = itlib.config(self.root(cwd))["language"]
-        if STAGES.search(flat(cmd)) and itlib.SECRET_TEXT.search(cmd) and self.root(cwd):
-            self.block("token_cmd", itlib.config(self.root(cwd))["it_contact"])
-        try:
-            self.shell(cmd, cwd, 0)
-        except itlib.Fail as e:
-            self.block("error", str(e)[:200])
+            segs = parse(cmd)
         except Unclear as e:
-            if self.strict(cwd) or self.seen_strict:
-                raise Block(self.say("unclear") + (self.say("unclear_why", e) if str(e) else ""))
-            if STAGES.search(flat(cmd)):  # (a) on a command it cannot read: every file a commit could take
-                root = self.root(cwd)
-                if root:
-                    self.screen_wide(root, bool(FORCED.search(flat(cmd))))
-
-    def file_tool(self, p, cwd):
-        """Edit/Write into a .git folder: blocked where (b) applies, for the repo of cwd or of that .git folder."""
-        if not isinstance(p, str) or not p:
+            if self.marked(self.cwd) and SENSITIVE.search(flat(cmd)):
+                raise Block("unclear", str(e))
+            if self.marked(self.cwd) and re.search(r"(?<![\w-])commit(?![\w-])", flat(cmd)):
+                self.commit_scan(self.cwd, [], wide=True)
             return
-        hits = git_dirs(p, cwd)
-        if hits and (self.strict(cwd) or any(itlib.marked(h[0]) for h in hits)) or \
-                (git_config_file(p, cwd) or plugin_cache(p, cwd)) and self.strict(cwd):
-            self.lang = itlib.config(self.root(cwd) or (hits[0][0] if hits else None))["language"]
-            self.block("git_dir" if hits or git_config_file(p, cwd) else "cache", p)
+        self.text = cmd
+        self.walk(segs, self.cwd, 0)
+        for args, cwd, alone in self.pushes:
+            self.push(args, cwd, alone and self.cmds == 1)
+        for args, cwd, first in self.commits:
+            self.commit_scan(cwd, args, wide=not first)
 
-    def root(self, cwd):
-        """The git root of cwd (cached), or None outside a repo."""
-        cwd = cwd or self.home
-        inside = git_dirs(cwd, cwd) if cwd else []
-        if inside:  # git cannot name the work tree from inside .git; the folder holding .git is the repo
-            return os.path.normpath(inside[0][0])
-        if cwd not in self.roots:
-            rc, out, _ = run(["git", "-C", cwd, "rev-parse", "--show-toplevel"]) if cwd and os.path.isdir(cwd) else (1, "", "")
-            self.roots[cwd] = os.path.normpath(out.strip()) if rc == 0 and out.strip() else None
-        return self.roots[cwd]
+    def walk(self, segs, cwd, depth):
+        if depth > 4:
+            raise Block("unclear", "lồng quá sâu")
+        for seg in segs:
+            cwd = self.segment(seg, cwd, depth)
+        return cwd
 
-    def strict(self, cwd):
-        """(b) applies: the it-support agent anywhere, everyone else where the session's repo or the repo a command moved to
-        carries the IT marker. A `cd` the hook follows may fail or run in a subshell, so it can only add checks, never drop one."""
-        if cwd is None:  # a folder the hook could not follow
-            return self.agent or STRICT_UNKNOWN_DIR or itlib.marked(self.root(self.home)) or \
-                itlib.marked(self.root(self.last or self.home))
-        return self.agent or itlib.marked(self.root(self.home)) or itlib.marked(self.root(cwd))
+    def segment(self, seg, cwd, depth):
+        words = list(seg.words)
+        while words and words[0].text in KEYWORDS and not words[0].quoted:
+            words = words[1:]
+        for op, w in seg.redirects:
+            if ">" in op:
+                self.words_written([w], cwd)
+        if not words or words[0].text in ("for", "select", "case"):
+            return cwd
+        assigns = []
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0].text) and not words[0].quoted:
+            assigns.append(words.pop(0))
+        self.words_written([Word.of(a.text.split("=", 1)[1], a.dynamic) for a in assigns], cwd)
+        argv, cwd2, assigns2 = self.unwrap(words, cwd)
+        assigns += assigns2
+        if not argv:
+            return cwd
+        head = argv[0]
+        name = name_of(head)
+        if name in ("cd", "chdir", "set-location", "sl", "pushd", "popd"):
+            return self.cd(argv, cwd)
+        self.cmds += 1
+        if name == "export":
+            for w in argv[1:]:
+                k, _, v = w.text.partition("=")
+                if k.startswith("GH_") and not w.dynamic:
+                    self.env[k] = v
+            return cwd
+        if head.dynamic or any(c in head.text for c in "*?["):
+            if self.marked(cwd2) and (any(PUSH_WORD.search(w.text) for w in argv) or SENSITIVE.search(flat(head.text))):
+                raise Block("unclear", head.text)
+            self.words_written(argv[1:], cwd2)
+            return cwd
+        if name == "git":
+            self.git(argv[1:], cwd2, assigns, depth)
+        elif name == "gh":
+            self.gh(argv[1:], cwd2, assigns, depth)
+        elif name in WEB:
+            if self.marked(cwd2) and any("github" in w.text.casefold() for w in argv) and \
+                    any(WEB_WRITE.match(w.text) for w in argv[1:]):
+                raise Block("api_write", name)
+        elif name in SHELLS or name in ("source", ".", "eval"):
+            self.shell(name, argv, cwd2, depth)
+        elif name in INTERPRETERS or re.match(r"^(python|pypy)[0-9.]*$", name):
+            self.code(argv, cwd2)
+        elif name in ("xargs", "find"):
+            self.inner(name, argv, cwd2, depth)
+        elif name not in READ_ONLY and self.marked(cwd2) and SENSITIVE.search(flat(" ".join(w.text for w in argv))):
+            raise Block("unclear", name)  # setsid git push…, npx -c 'git push…', tmux new 'gh pr merge…'
+        if name == "sed":
+            ro = not any(re.match(r"^(-[a-zA-Z]*i|--in-place)", w.text) for w in argv[1:])
+        elif name == "find":
+            ro = not any(w.text in FIND_ACTS for w in argv[1:])
+        else:  # a shell's or eval's commands were judged one by one above
+            ro = name in READ_ONLY | SHELLS | {"source", ".", "eval"}
+        if not ro:
+            self.words_written(argv[1:], cwd2, destructive=name in ("rm", "rmdir", "mv"))
+        return cwd
 
-    def places(self, cwd):
-        """Where a git command may really run: the folder the hook followed it to, and the session's folder."""
-        return [c for c in dict.fromkeys([cwd if cwd else self.last, self.home]) if c]
+    def cd(self, argv, cwd):
+        args = [w for w in argv[1:] if w.text not in ("-P", "-L", "-e", "-@", "--")]
+        if argv[0].text == "popd" or len(args) > 1 or args and (args[0].dynamic or args[0].text == "-"):
+            return None
+        if not args:
+            return os.path.expanduser("~")
+        t = os.path.expanduser(args[0].text)
+        return os.path.normpath(t if os.path.isabs(t) else os.path.join(cwd, t)) if (cwd or os.path.isabs(t)) else None
 
-    def cfg(self, cwd):
-        return itlib.config(self.root(cwd))
+    def unwrap(self, argv, cwd):
+        """Drop runners that only start the next word as a command; returns (argv, cwd of the command, assignments)."""
+        assigns = []
+        while argv and not argv[0].dynamic and name_of(argv[0]) in WRAPPERS:
+            n, rest = name_of(argv[0]), argv[1:]
+            if n == "env":
+                while rest and (rest[0].text.startswith("-") or "=" in rest[0].text):
+                    t = rest.pop(0).text
+                    if t in ("-C", "--chdir") or t.startswith("--chdir="):
+                        d = t.split("=", 1)[1] if "=" in t else (rest.pop(0).text if rest else "")
+                        cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(d))) if cwd else None
+                    elif t.startswith(("-S", "--split-string")):
+                        rest = [Word.of(t + " " + " ".join(w.text for w in rest), True)]
+                        break
+                    elif "=" in t and not t.startswith("-"):
+                        assigns.append(Word.of(t))
+                    elif t in ("-u", "--unset") and rest:
+                        rest.pop(0)
+            elif n == "timeout":
+                while rest and rest[0].text.startswith("-"):
+                    if rest.pop(0).text in ("-s", "--signal", "-k", "--kill-after") and rest:
+                        rest.pop(0)
+                rest = rest[1:]
+            elif n in ("sudo", "doas", "nice", "stdbuf", "ionice"):
+                while rest and rest[0].text.startswith("-"):
+                    t = rest.pop(0).text
+                    if t in ("-u", "-g", "-U", "-C", "-D", "-h", "-p", "-r", "-t", "-n", "-o", "-e", "-c", "--user") and rest:
+                        rest.pop(0)
+            else:
+                while rest and rest[0].text.startswith("-"):
+                    rest.pop(0)
+            argv = rest
+        return argv, cwd, assigns
 
-    # ---------------------------------------------------------------- (a) secrets
+    def shell(self, name, argv, cwd, depth):
+        texts = [w.text for w in argv[1:]]
+        if name == "eval":
+            return self.nested(" ".join(texts), any(w.dynamic for w in argv[1:]), cwd, depth)
+        for j, t in enumerate(texts):
+            tl = t.casefold()
+            if tl in ("-c", "/c", "/k", "-command") or re.match(r"^-[a-z]*c$", tl):
+                if j + 1 >= len(texts):
+                    break
+                return self.nested(texts[j + 1], argv[j + 2].dynamic, cwd, depth)
+            if tl.startswith("-") or name == "cmd" and tl.startswith("/"):
+                continue
+            path = os.path.join(cwd or "", os.path.expanduser(t))
+            try:
+                with open(path, encoding="utf-8") as f:
+                    return self.nested(f.read(CAP), argv[j + 1].dynamic, cwd, depth)
+            except (OSError, UnicodeDecodeError):
+                return self.nested(t, True, cwd, depth)
+        # a shell reading its commands from stdin (echo … | sh): judge the whole call's text
+        if self.marked(cwd) and SENSITIVE.search(flat(self.text)):
+            raise Block("unclear", name)
 
-    def stage(self, cwd, sub, args):
-        for place in self.places(cwd):
-            self.stage_at(place, sub, args)
+    def nested(self, text, dynamic, cwd, depth):
+        if dynamic:
+            if self.marked(cwd) and (SENSITIVE.search(flat(text)) or PUSH_WORD.search(flat(text))):
+                raise Block("unclear", text[:60])
+            return
+        try:
+            segs = parse(text)
+        except Unclear as e:
+            if self.marked(cwd) and SENSITIVE.search(flat(text)):
+                raise Block("unclear", str(e))
+            return
+        self.walk(segs, cwd, depth + 1)
 
-    def stage_at(self, cwd, sub, args):
-        root = self.root(cwd)
+    def code(self, argv, cwd):
+        """python -c, node -e, a script file: a push, a merge or a ref write named in the code is unclear (the code's path words
+        are judged with the other arguments)."""
+        texts = [w.text for w in argv[1:]]
+        for j, t in enumerate(texts):
+            if t in ("-c", "-e", "--eval", "-p", "--print", "-r", "-E") and j + 1 < len(texts):
+                code = texts[j + 1]
+                if self.marked(cwd) and SENSITIVE.search(flat(code)):
+                    raise Block("unclear", "%s %s" % (argv[0].text, t))
+                return
+            if t in ("-m", "-X", "-W"):
+                return
+            if t.startswith("-"):
+                continue
+            try:
+                with open(os.path.join(cwd or "", t), encoding="utf-8") as f:
+                    code = f.read(CAP)
+            except (OSError, UnicodeDecodeError):
+                return
+            if self.marked(cwd) and SENSITIVE.search(flat(code)):
+                raise Block("unclear", t)
+            return
+
+    def inner(self, name, argv, cwd, depth):
+        """The command xargs or find -exec runs, its filled-in arguments unknown."""
+        texts = [w.text for w in argv]
+        if name == "find":
+            starts = [j for j, t in enumerate(texts) if t in ("-exec", "-execdir", "-ok", "-okdir")]
+            cmds = [argv[j + 1:] for j in starts]
+            cmds = [c[:next((k for k, w in enumerate(c) if w.text in (";", "+")), len(c))] for c in cmds]
+        else:
+            j = 1
+            while j < len(argv) and texts[j].startswith("-"):
+                j += 2 if texts[j] in ("-I", "-n", "-L", "-P", "-d", "-E", "-s", "-a") else 1
+            cmds = [argv[j:]]
+        for c in cmds:
+            if c:
+                self.segment(Seg(c + [Word.of("{}", True)], []), cwd, depth + 1)
+                self.cmds -= 1  # the runner itself was counted
+
+    # ------------------------------------------------------------------ git
+
+    def git(self, args, cwd, assigns, depth):
+        i, configured = 0, bool(assigns)
+        while i < len(args) and args[i].text.startswith("-"):
+            t = args[i].text
+            key = t.split("=", 1)[0]
+            if t in ("--version", "--help", "-h"):
+                return
+            if key in GIT_VALUE:
+                val = t.split("=", 1)[1] if "=" in t else (args[i + 1].text if i + 1 < len(args) else "")
+                if key == "-C":
+                    if "=" not in t and i + 1 < len(args) and args[i + 1].dynamic:
+                        cwd = None
+                    elif cwd or os.path.isabs(os.path.expanduser(val)):
+                        cwd = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(val)))
+                else:
+                    configured = True
+                i += 1 if "=" in t else 2
+                continue
+            i += 1
+        if i >= len(args):
+            return
+        sub, rest = args[i], args[i + 1:]
+        if sub.dynamic:
+            if self.marked(cwd):
+                raise Block("unclear", "git " + sub.text)
+            return
+        s = sub.text.casefold()
+        if s not in GIT_KNOWN and self.marked(cwd):
+            alias = run(["git", "-C", cwd or self.cwd, "config", "--get", "alias." + s])[1].strip()
+            if alias.startswith("!"):
+                return self.nested(alias[1:] + " " + " ".join(shlex.quote(w.text) for w in rest),
+                                   any(w.dynamic for w in rest), cwd, depth)
+            if alias and depth < 4:
+                try:
+                    words = [Word.of(x) for x in shlex.split(alias)]
+                except ValueError:
+                    raise Block("unclear", "git " + sub.text)
+                return self.git(words + rest, cwd, assigns, depth + 1)
+        if s == "push":
+            self.pushes.append((rest, cwd, not configured))
+        elif s in ("send-pack", "http-push") or s == "subtree" and any(w.text == "push" for w in rest):
+            if self.marked(cwd):
+                raise Block("push_check", "git " + s)
+        elif s == "commit":
+            self.commits.append((rest, cwd, self.cmds == 1))
+        elif s in GIT_WRITES:
+            paths = [w for w in rest if not w.text.startswith("-") or w.text.startswith(("--file=", "--template="))]
+            if s == "config":  # only a file it is told to write lands in the work tree
+                files = [rest[k + 1] for k, w in enumerate(rest[:-1]) if w.text in ("-f", "--file")]
+                paths = files + [w for w in rest if w.text.startswith("--file=")]
+            elif s == "init" and not paths:
+                paths = [Word.of(".")]
+            self.words_written(paths, cwd)
+
+    def push(self, args, cwd, alone):
+        root = self.marked(cwd)
+        if not root:
+            return
+        if not alone or cwd is None:
+            raise Block("push_alone", "git push " + " ".join(w.text for w in args))
+        cfg = itlib.config(root)
+        if not cfg["default_branch"]:
+            raise Block("no_default")
+        main = {b.casefold() for b in (cfg["default_branch"], "main", "master")}
+        for w in args:
+            t = w.text
+            if w.dynamic:
+                raise Block("unclear", "git push " + t)
+            if t.startswith("-"):
+                if PUSH_FORCE.match(t):
+                    raise Block("force", t)
+                if t not in PUSH_FLAGS and not re.match(r"^-[uqvn]+$", t):
+                    raise Block("push_flag", t)
+            elif t.startswith(("+", ":")) or "*" in t:
+                raise Block("force", t)
+        rc, out, err = run(["git", "-C", cwd, "push", "--dry-run", "--porcelain", "--no-verify"] + [w.text for w in args],
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never"))
+        lines = re.findall(r"^([ +\-*!=])\t([^\t:]*):([^\t]*)\t", out, re.M)
+        if not lines:
+            raise Block("push_check", (err.strip().splitlines() or ["git push --dry-run: rc %s" % rc])[-1][:120])
+        for flag, src, dst in lines:
+            b = re.sub(r"^refs/heads/", "", dst)
+            if dst.startswith("refs/heads/") and b.casefold() in main:
+                raise Block("push_main", b)
+            if flag in "+-":
+                raise Block("force", "%s:%s" % (src, dst))
+        for flag, src, dst in lines:
+            if flag in " *" and src:
+                _, text, _ = run(["git", "-C", cwd, "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-U0",
+                                  "--format=", src, "--not", "--remotes", "--"], limit=itlib.SCAN_TOTAL)
+                self.secret(itlib.patch_secret(text), cfg)
+
+    # ------------------------------------------------------------------ H5
+
+    def commit_scan(self, cwd, args, wide):
+        root = self.marked(cwd)
         if not root:
             return
         texts = [w.text for w in args]
-        paths = None
-        if not any(w.dynamic for w in args) and not any(t.startswith("--pathspec-from-file") for t in texts):
-            paths = self.commit_paths(root, texts) if sub == "commit" else self.add_paths(cwd, texts)
-        if paths is None:
-            forced = sub != "commit" and any(t == "--force" or t.startswith("--pathspec-from-file") or
-                                             re.match(r"^-[a-zA-Z]*f", t) for t in texts)
-            return self.screen_wide(root, forced)
-        self.screen(root, paths)
+        more = wide or any(t in ("-a", "--all", "-i", "--include", "-o", "--only") or re.match(r"^-[a-zA-Z]*a", t) and
+                           not t.startswith("--") for t in texts) or self.pathspec(texts)
+        diff = ["git", "-C", root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--diff-filter=d"]
+        cfg = itlib.config(root)
+        for extra in (["--cached"], []) if more else (["--cached"],):
+            rc, text, _ = run(diff + extra, limit=itlib.SCAN_TOTAL)
+            self.secret(itlib.patch_secret(text), cfg)
+        if wide:
+            rc, out, _ = run(["git", "-C", root, "ls-files", "-z", "-o", "--exclude-standard"])
+            hit = itlib.secret_problem(root, [p for p in out.split("\0") if p], sizes=False) if rc == 0 else None
+            self.secret(hit, cfg)
 
-    def add_paths(self, cwd, texts):
-        """What `git add <texts>` would add, from git's own dry run (root-relative), or None when it cannot say."""
-        rc, out, _ = run(["git", "-C", cwd, "add", "--dry-run"] + texts, timeout=60)
-        return dry_run_paths(out) if rc == 0 else None
-
-    def commit_paths(self, root, texts):
-        """Staged files, plus the tracked files with changes when the commit takes them too (-a, -i, -o, a pathspec)."""
-        more, i = False, 0
+    @staticmethod
+    def pathspec(texts):
+        """`git commit` names files (it then takes their unstaged changes too)."""
+        i = 0
         while i < len(texts):
             t = texts[i]
             if t == "--":
-                more = more or i + 1 < len(texts)
-                break
-            if t.startswith("--"):
-                k = t.split("=", 1)[0]
-                more = more or k in COMMIT_MORE
-                if "=" not in t and k in COMMIT_VALUE:
-                    i += 1
-            elif t.startswith("-") and len(t) > 1:
-                for n, c in enumerate(t[1:]):
-                    more = more or c in "aiop"
-                    if c in "mFCct":
-                        i += 1 if n == len(t) - 2 else 0  # the value is the next word, or the rest of this one
-                        break
-            else:
-                more = True  # a pathspec
-            i += 1
-        rc, staged, _ = run(["git", "-C", root, "diff", "--cached", "--name-only", "-z", "--diff-filter=d"])
-        if rc != 0:
-            return None
-        paths = nul_list(staged)
-        if more:
-            rc, changed, _ = run(["git", "-C", root, "diff", "--name-only", "-z", "--diff-filter=d"])
-            if rc != 0:
-                return None
-            paths += nul_list(changed)
-        return paths
-
-    def screen_wide(self, root, forced):
-        """(a) when the hook cannot tell what a command stages: every file it could take. Staged and changed tracked files are
-        checked in full; new files (and, when the command forces or feeds its own list, ignored ones) only for secrets, since a
-        big dataset lying in the folder is common and this check runs on a guess."""
-        known, new = [], []
-        for args, into in ((["diff", "--cached", "--name-only", "-z", "--diff-filter=d"], known),
-                           (["diff", "--name-only", "-z", "--diff-filter=d"], known),
-                           (["ls-files", "-z", "-o", "--exclude-standard"], new),
-                           (["ls-files", "-z", "-o", "-i", "--exclude-standard"] if forced else None, new)):
-            if args:
-                rc, out, _ = run(["git", "-C", root] + args, timeout=60)
-                if rc == 0:
-                    into += nul_list(out)
-        self.screen(root, known)
-        self.screen(root, new, sizes=False)
-
-    def screen(self, root, paths, sizes=True):
-        hit = itlib.secret_problem(root, paths, sizes)
-        if hit:
-            self.block(hit[0], hit[1], itlib.config(root)["it_contact"])
-
-    # ---------------------------------------------------------------- shell
-
-    def shell(self, cmd, cwd, depth):
-        if depth > 3:
-            raise Unclear("lồng quá sâu")
-        if depth and not self.agent and not mentions(cmd):
-            return
-        segs = split(cmd)
-        self.alone = self.alone and len(segs) == 1
-        for words, redirects in segs:
-            cwd = self.segment(words, redirects, cwd, depth)
-
-    def segment(self, words, redirects, cwd, depth):
-        if cwd:
-            self.last = cwd
-        strict = self.strict(cwd)
-        self.seen_strict = self.seen_strict or strict
-        if strict and any(r.dynamic for r in redirects):
-            raise Unclear("chuyển hướng tới " + next(r.text for r in redirects if r.dynamic))
-        if strict:
-            for r in redirects:
-                key = self.writes_git_dir(r.text, cwd, scratch_ok=True)
-                if key:
-                    self.block(key, r.text)
-        for w in words:
-            if re.match(r"(?i)^(?:GIT|GH|GITHUB)_[A-Z0-9_]*=", w.text) or re.match(r"(?i)^(?:GIT|GH|GITHUB)_", w.text) and \
-                    words[0].text.casefold() in ("export", "set", "declare", "typeset", "readonly", "local", "setx"):
-                raise Unclear("biến môi trường " + w.text.split("=")[0])
-        while words and words[0].text in KEYWORDS and not words[0].quoted_head:
-            words = words[1:]
-        if words and words[0].text in ("for", "select", "case"):
-            return cwd
-        i = 0
-        while i < len(words) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[i].text) and not words[i].quoted_head:
-            i += 1
-        for w in words[:i] if strict else []:
-            key = self.writes_git_dir(w.text.split("=", 1)[1], cwd, scratch_ok=False)
-            if key:
-                self.block(key, w.text)
-        self.chdir, shell_cwd = None, cwd
-        argv = self.unwrap(words[i:])
-        if not argv:
-            return cwd
-        for d in self.chdir or []:
-            cwd = None if d is None or not cwd and not os.path.isabs(os.path.expanduser(d)) else \
-                os.path.normpath(os.path.join(cwd or "", os.path.expanduser(d)))
-            strict = strict or self.strict(cwd)
-        head = argv[0]
-        if head.dynamic or any(c in head.text for c in "*?["):
-            raise Unclear(head.text)
-        name = os.path.basename(head.text.replace("\\", "/")).casefold()
-        name = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", name)
-        # no VAR=… and no wrapper (env, nohup…) before it: BASH_ENV, PYTHONPATH and the like change what the helper runs
-        helper = self.helper = self.launcher(name, argv, cwd) if argv[0] is words[0] else None
-        if self.agent and name not in AGENT_HEADS and not helper and \
-                not (name == "claude" and [w.text for w in argv[1:]] == ["--version"]):
-            self.block("agent", " ".join(w.text for w in argv)[:120])
-        lister = name == "find" and not any(w.text in ("-delete", "-fprint", "-fprint0", "-fprintf", "-fls") for w in argv)
-        if strict and not lister and name not in READ_ONLY | {"cd", "set-location", "sl", "chdir", "pushd", "popd"}:
-            here = git_dirs(cwd, cwd) if cwd and name != "git" else []
-            if here and not scratch(here):
-                self.block("git_dir", cwd)
-            if cwd and plugin_cache(cwd, cwd):
-                self.block("cache", cwd)
-            prev = ""
-            for w in words[:i] + argv[1:]:
-                skip = prev in EXCLUDES or w.text.startswith(("--exclude=", "--exclude-dir=", "--ignore="))
-                prev = w.text
-                if skip or w is helper or name == "git" and w.text.startswith("-") and "=" not in w.text:
-                    continue
-                for t in {w.text, w.text.split("=", 1)[-1]}:
-                    # the helper and gh read and write the agent's scratch files (<T>/status, --body-file, -F body=@<T>/…)
-                    key = self.writes_git_dir(t, cwd, scratch_ok=name in ("mkdir", "gh") or bool(helper))
-                    if key:
-                        self.block(key, w.text)
-        if name in ("cd", "set-location", "sl", "chdir", "pushd"):
-            while len(argv) > 2 and argv[1].text in ("-P", "-L", "-e", "-@", "-n"):
-                argv = argv[:1] + argv[2:]
-            if len(argv) == 1:
-                return os.path.expanduser("~")
-            if argv[1].dynamic or len(argv) > 2 or argv[1].text == "-":
-                return None
-            t = os.path.expanduser(argv[1].text)
-            return os.path.normpath(t if os.path.isabs(t) else os.path.join(cwd, t)) if cwd else None
-        if name == "popd":
-            return None
-        if name in ("source", ".") and len(argv) == 2 and not argv[1].dynamic and \
-                re.search(r"(^|[/\\])(bin|Scripts)[/\\]activate(\.[a-z]+)?$", argv[1].text):
-            return shell_cwd  # a Python virtual environment
-        if name in NEVER:
-            raise Unclear(name)
-        if name == "fd":  # -x/-X run a command, also inside a bundle or glued to its value (-Hx, -xgit)
-            for w in argv[1:]:
-                if w.text.startswith("--exec") or re.match(r"^-[^-]*[xX]", w.text):
-                    raise Unclear("fd " + w.text)
-        if name == "rg" and any(w.text.startswith("--pre") for w in argv):
-            raise Unclear("rg --pre")
-        if name in PAGERS and any(w.text.startswith(("+", "-P", "--pager")) for w in argv[1:]):
-            raise Unclear(name + " " + next(w.text for w in argv[1:] if w.text.startswith(("+", "-P", "--pager"))))
-        for w in words[:i] if strict else []:  # PAGER='git push' less f: a command kept in a variable
-            if re.search(r"\s", w.text) and mentions(w.text.split("=", 1)[1]):
-                raise Unclear(w.text.split("=", 1)[0])
-        known = {"git", "gh", "find", "xargs", "mkdir"} | WEB | SHELLS | INTERPRETERS | READ_ONLY | LOOKUP
-        if name not in known and not re.match(r"^(python|pypy)[0-9.]*$", name):
-            # only git, gh and the programs this file reads may run git: a program it cannot read whose name or any word names
-            # git/gh/curl/wget (setsid git push, npx -c 'git push', git-push, tmux new 'gh pr merge') is unclear
-            for w in [head] + argv[1:]:
-                n = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", os.path.basename(w.text.replace("\\", "/")).casefold())
-                # any git-<name> program as the command; as a word, a path to one or a git program's own name
-                runs = n in ({"git", "gh"} | WEB | SHELLS | INTERPRETERS | NEVER | WRAPPERS) - {"."} or \
-                    n.startswith("git-") and (w is head or "/" in w.text.replace("\\", "/") or
-                                              n[4:] in SAFE_GIT | GIT_OTHER | GIT_PROGRAMS or
-                                              n[4:].startswith(("remote-", "credential-")))
-                if runs or re.search(r"\s", w.text) and mentions(w.text) or w.dynamic and n.startswith("$"):
-                    raise Unclear("%s %s" % (name, w.text))
-        if name == "git":
-            after = self.git(argv[1:], cwd)
-            return shell_cwd if self.chdir else after
-        if name == "gh":
-            if strict:
-                self.gh(argv[1:], cwd)
-            return cwd
-        if name in WEB:
-            words_ = [w.text for w in argv[1:]]
-            hidden = any(w.dynamic or w.text.startswith("@") or w.text in ("-K", "--config") or w.text.startswith("--config=")
-                         for w in argv[1:])  # the target or the request is in a file or a variable
-            sends = any(w.text.split("=", 1)[0] in WEB_WRITE or re.match(r"^-[a-zA-Z]*[XdFTK]", w.text) for w in argv[1:])
-            if strict and (hidden or sends and any("github" in t.casefold() for t in words_)):  # a GitHub download passes
-                self.block("github_write", name)
-            return cwd
-        if name in SHELLS:
-            self.run_shell(name, argv, cwd, depth)
-            return cwd
-        if strict and (name in INTERPRETERS or re.match(r"^(python|pypy)[0-9.]*$", name)):
-            self.interpreter(argv, cwd)
-            return cwd
-        if name == "find":
-            for j, w in enumerate(argv):
-                if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
-                    self.inner(argv[j + 1:])
-            return cwd
-        if name == "xargs":  # its options take values (-n 1, -I {}), so any sensitive word anywhere counts
-            for k in range(1, len(argv)):
-                if not argv[k].text.startswith("-"):
-                    self.inner(argv[k:k + 1])
-            return cwd
-        return cwd
-
-    def writes_git_dir(self, word, cwd, scratch_ok):
-        """The message key ("git_dir" or "cache") when a path word lands in a .git folder (by name, case, 8.3 name, a link, or a
-        glob) or in Claude Code's plugin folder; scratch_ok spares the agent's own scratch folder in .git. Words that are no
-        path (flags, plain text) resolve to neither."""
-        if not word or word.startswith("-"):
-            return None
-        cands = [word]
-        if any(c in word for c in "*?["):
-            try:
-                cands = glob.glob(word if os.path.isabs(word) else os.path.join(cwd or "", word)) or [word]
-            except (OSError, ValueError, re.error):
-                return "git_dir"
-        for c in cands:
-            hits = git_dirs(c, cwd)
-            if hits and not (scratch_ok and scratch(hits)) or git_config_file(c, cwd):
-                return "git_dir"
-            if plugin_cache(c, cwd):
-                return "cache"
-        return None
-
-    def inner(self, argv):
-        """A command another program runs with arguments it fills in (find -exec, xargs): sensitive ones are unclear."""
-        n = os.path.basename(argv[0].text.replace("\\", "/")).casefold() if argv else ""
-        n = re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", n)
-        if not argv or argv[0].dynamic or n in SHELLS | INTERPRETERS | WEB | NEVER | {"git", "gh"} | WRAPPERS:
-            raise Unclear(n or "find/xargs")
-
-    def unwrap(self, argv):
-        """Drop runners that only start the next word as a command (env, command, nohup, timeout...)."""
-        while argv:
-            n = re.sub(r"\.exe$", "", os.path.basename(argv[0].text.replace("\\", "/")).casefold())
-            if n not in WRAPPERS or argv[0].dynamic:
-                return argv
-            rest = argv[1:]
-            if n == "env":
-                while rest and (rest[0].text.startswith("-") or "=" in rest[0].text):
-                    t = rest[0].text
-                    if t in ("-C", "--chdir") or t.startswith("--chdir="):  # the command runs elsewhere
-                        d = t.split("=", 1)[1] if "=" in t else (rest[1].text if len(rest) > 1 and not rest[1].dynamic else None)
-                        self.chdir = (self.chdir or []) + [d]
-                        rest = rest[1:] if "=" in t else rest[2:]
-                        continue
-                    if t in ("-u", "--unset", "-S", "--split-string") or t.startswith(("-S", "--split-string", "-C")):
-                        raise Unclear("env " + t)
-                    rest = rest[1:]
-            elif n == "timeout":
-                while rest and rest[0].text.startswith("-"):
-                    if rest[0].text in ("-s", "--signal", "-k", "--kill-after"):
-                        rest = rest[1:]
-                    rest = rest[1:]
-                rest = rest[1:]  # the duration
-            elif n == "nice":
-                if rest and rest[0].text == "-n":
-                    rest = rest[2:]
-                elif rest and rest[0].text.startswith("-"):
-                    rest = rest[1:]
-            elif n in ("command", "builtin"):
-                if rest and rest[0].text in ("-v", "-V"):
-                    return []
-                while rest and rest[0].text.startswith("-"):
-                    rest = rest[1:]
-            elif rest and rest[0].text.startswith("-"):
-                raise Unclear(n + " " + rest[0].text)
-            argv = rest
-        return argv
-
-    def launcher(self, name, argv, cwd):
-        """`sh <plugin>/scripts/py.sh helper.py ...` or `python <plugin>/scripts/helper.py ...`: the agent's helper. Returns the
-        word naming the script, or None. Layer 1 trusts the copy next to itself; layer 2 only the copy Claude Code installed from
-        marketplace sapp, never one next to itself in the repo."""
-        texts = [w.text for w in argv]
-        # alone: no earlier command of the call can set or swap anything; the program is a bare name found on PATH
-        if any(w.dynamic for w in argv) or not self.alone or re.search(r"[/\\]", argv[0].text):
-            return None
-
-        def at(p, f):
-            # no `..`: realpath folds `<code>/..` away even when <code> is no folder, so code could hide in the path text
-            if not (cwd or os.path.isabs(p)) or ".." in re.split(r"[/\\]", p):
-                return False
-            full = p if os.path.isabs(p) else os.path.join(cwd, p)
-            if STRICT_UNKNOWN_DIR:
-                return installed(full, f)
-            # as written too: py.sh runs the helper.py of the folder it was called from, not of the file a link points to
-            here = os.path.join(HERE, f)
-            return os.path.normpath(full) == os.path.normpath(here) and os.path.realpath(full) == os.path.realpath(here)
-        if name in ("sh", "bash") and len(texts) >= 3 and at(texts[1], "py.sh") and texts[2] == "helper.py":
-            return argv[1]
-        if name == "py" or re.match(r"^python[0-9.]*$", name):  # other interpreters read -E, -B… as code
-            files = [t for t in texts[1:] if not t.startswith("-")]
-            if files and at(files[0], "helper.py") and all(t in ("-I", "-B", "-3", "-E", "-s")
-                                                           for t in texts[1:texts.index(files[0])]):
-                return argv[texts.index(files[0])]
-        return None
-
-    def run_shell(self, name, argv, cwd, depth):
-        if self.helper:
-            return
-        texts = [w.text for w in argv[1:]]
-        if name in ("pwsh", "powershell", "cmd") and not any(t.casefold() in ("-c", "-command") for t in texts):
-            raise Unclear(name)
-        for j, t in enumerate(texts):
-            tl = t.casefold()
-            if tl in ("-c", "/c", "-command", "/k", "-commandwithargs") or re.match(r"^-[a-z]*c$", tl):
-                if j + 1 >= len(texts) or argv[j + 2].dynamic or name == "cmd":
-                    raise Unclear(name + " " + t)
-                return self.shell(texts[j + 1], cwd, depth + 1)
-            if tl.startswith(("-e", "-enc", "/e")) and name in ("pwsh", "powershell"):
-                raise Unclear(name + " " + t)
-            if tl.startswith("-") or tl.startswith("/") and name == "cmd":
-                continue
-            path = t if os.path.isabs(t) else os.path.join(cwd or "", t)
-            if not cwd and not os.path.isabs(t):
-                raise Unclear(t)
-            try:
-                with open(path, encoding="utf-8") as f:
-                    text = f.read(262144 + 1)
-            except (OSError, UnicodeDecodeError):
-                raise Unclear(t)
-            if len(text) > 262144:
-                raise Unclear(t)
-            return self.shell(text, cwd, depth + 1)
-        raise Unclear(name)  # a shell with no command or file reads stdin
-
-    def interpreter(self, argv, cwd):
-        if self.helper:
-            return
-        texts = [w.text for w in argv[1:]]
-        code, j, label = None, 0, argv[0].text
-        while j < len(texts):
-            t = texts[j]
-            if t in ("-c", "-e", "--eval", "-p", "--print", "-r", "-E"):
-                if j + 1 >= len(texts) or argv[j + 2].dynamic:
-                    raise Unclear(argv[0].text + " " + t)
-                code, label = texts[j + 1], "%s %s" % (argv[0].text, t)
-                break
-            if t == "-m":
-                if j + 1 < len(texts) and texts[j + 1] in PY_MODULES:
-                    return
-                raise Unclear(argv[0].text + " -m")
-            if t in ("-X", "-W"):
-                j += 2
-                continue
-            if t.startswith("-") and t != "-":
-                j += 1
-                continue
-            if t == "-" or argv[j + 1].dynamic or (not cwd and not os.path.isabs(t)):
-                raise Unclear(argv[0].text)
-            try:
-                with open(t if os.path.isabs(t) else os.path.join(cwd, t), encoding="utf-8") as f:
-                    code = f.read(262144 + 1)
-            except (OSError, UnicodeDecodeError):
-                raise Unclear(t)
-            label = t
-            break
-        if code is None or len(code) > 262144:
-            raise Unclear(argv[0].text)
-        low = unicodedata.normalize("NFKC", code).casefold()
-        hit = [w for w in SCRIPT_WORDS if w in low]
-        if hit:
-            raise Unclear("%s (%s)" % (label, hit[0]))
-
-    # ---------------------------------------------------------------- git
-
-    def git(self, args, cwd):
-        """The shell's cwd after this segment: `git -C` changes the directory of that one git only."""
-        shell_cwd, i = cwd, 0
-        while i < len(args) and args[i].text.startswith("-"):
-            t = args[i].text
-            if t == "-C" and i + 1 < len(args):
-                if args[i + 1].dynamic or not cwd and not os.path.isabs(args[i + 1].text):
-                    raise Unclear("git -C")
-                cwd = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(args[i + 1].text)))
+                return i + 1 < len(texts)
+            if t in ("-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message", "-t",
+                     "--template", "--author", "--date", "--fixup", "--squash", "--cleanup", "--trailer"):
                 i += 2
                 continue
-            if t in ("--no-pager", "-P", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs",
-                     "--no-optional-locks"):
-                i += 1
+            if re.match(r"^-[a-zA-Z]*[mFCct]$", t):
+                i += 2
                 continue
-            if t in ("--version", "--help", "-h"):
-                return shell_cwd
-            raise Unclear("git " + t)
-        if i >= len(args):
-            return shell_cwd
-        sub, rest = args[i], args[i + 1:]
-        if sub.dynamic:
-            raise Unclear("git " + sub.text)
-        s = sub.text.casefold()
-        if s not in SAFE_GIT:
-            if not self.strict(cwd) and s not in GIT_OTHER:
-                for place in self.places(cwd):
-                    if self.root(place):
-                        self.screen_wide(self.root(place), False)
-            raise Unclear("git " + sub.text)
-        for w in rest:
-            tl = w.text.casefold()
-            if tl.startswith(GIT_RUNS) or (s == "clone" and tl in ("-u", "-c")) or (s == "rebase" and tl in ("-x",)):
-                raise Unclear("git %s %s" % (s, w.text))
-        if s == "lfs" and any(w.text.casefold() in ("push", "foreach", "run") for w in rest):
-            raise Unclear("git " + s)
-        if s == "config" and self.strict(cwd):
-            self.config(rest)
-        if s == "remote" and self.strict(cwd) and any(w.text.casefold().startswith("--mirror") for w in rest):
-            self.block("push_remote", " ".join(w.text for w in rest)[:80])
-        if s in ("add", "stage", "commit"):
-            self.stage(cwd, s, rest)
-        if s == "push" and self.strict(cwd):
-            self.push(rest, cwd)
-        return shell_cwd
+            if not t.startswith("-"):
+                return True
+            i += 1
+        return False
 
-    def config(self, args):
-        """`git config` reads pass; a write passes only for a key in GIT_CONFIG_OK, in the plain `git config [--global|--local]
-        <key> <value>` or `git config set <key> <value>` form. Anything else (another file, --add, --unset, a third word) blocks."""
-        texts = [w.text for w in args]
-        if any(w.dynamic for w in args):
-            raise Unclear("git config")
-        rest = [t for t in texts if t not in CONFIG_MODIFIERS and not t.startswith(("--type=", "--default="))]
-        if any(t in CONFIG_READS for t in rest) or rest[:1] in (["get"], ["list"]):
-            if not any(t in ("--add", "--replace-all", "--unset", "--unset-all", "-e", "--edit") or
-                       t.startswith(("--file", "-f", "--blob", "--system", "--worktree", "--rename", "--remove")) for t in rest):
-                return
-        if rest[:1] == ["set"]:
-            rest = rest[1:]
-        if len(rest) == 1 and not rest[0].startswith("-"):
-            return  # `git config <key>` reads it
-        if len(rest) != 2 or rest[0].startswith("-") or rest[1].startswith("-") or rest[0].casefold() not in GIT_CONFIG_OK:
-            self.block("config", ", ".join(sorted(GIT_CONFIG_OK)), ("git config " + " ".join(texts))[:80])
+    def secret(self, hit, cfg):
+        if hit:
+            raise Block("secret" if hit[0] == "secret" else "token", hit[1], cfg["it_contact"])
 
-    def protected_branches(self, cwd):
-        """The main branch of a marked repo is the marker's default_branch (required: no default, no push); main and master always.
-        Elsewhere (the agent in a repo without marker) origin/HEAD only adds to the list, never removes from it."""
-        cfg = self.cfg(cwd)
-        if cfg["marked"] and not cfg["default_branch"]:
-            self.block("no_default")
-        b = cfg["default_branch"]
-        if not cfg["marked"]:
-            rc, out, _ = run(["git", "-C", cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])
-            b = out.strip().split("/", 1)[-1] if rc == 0 else ""
-        return {x.casefold() for x in (b, "main", "master") if x}
+    # ------------------------------------------------------------------ gh
 
-    def push(self, args, cwd):
-        """An allowlist: `git push [flags] <remote> <refspec>...`, each refspec a branch name or `src:dst` naming a branch that is
-        not the main branch, to a remote with no mirror or push mapping. The local git config never makes a push pass."""
-        pos = []
-        for w in args:
-            if w.dynamic:
-                raise Unclear("git push " + w.text)
-            if w.text.startswith("-"):
-                if w.text not in PUSH_FLAGS:
-                    t = w.text.split("=", 1)[0]
-                    forceful = t in ("--force", "--force-with-lease", "--force-if-includes", "--delete", "--all",
-                                     "--mirror", "--prune", "--tags", "--follow-tags") or re.match(r"^-[a-z]*[fd]", t)
-                    self.block("force" if forceful else "push_flag", w.text)
-                continue
-            pos.append(w.text)
-        if not cwd:
-            raise Unclear("git push (thư mục không rõ)")
-        if len(pos) < 2:
-            self.block("push_plain", ("git push " + " ".join(pos)).strip())
-        remote, refspecs = pos[0], pos[1:]
-        prot = set()
-        for place in self.places(cwd):
-            prot |= self.protected_branches(place)
-            if BRANCH.match(remote) and (self.git_out(place, ["config", "--get", "remote.%s.mirror" % remote]) or
-                                         self.git_out(place, ["config", "--get-all", "remote.%s.push" % remote])):
-                self.block("push_remote", remote)
-        for r in refspecs:
-            if r.startswith("+") or "*" in r:
-                self.block("force", r)
-            src, sep, dst = r.partition(":")
-            if sep and not src:
-                self.block("force", r)
-            if not sep:
-                dst = src
-            d = re.sub(r"^(refs/)?heads/", "", dst, flags=re.I)  # git reads heads/main as refs/heads/main
-            if d.casefold() in ("head", "@") or not BRANCH.match(d) or d.casefold().startswith(("refs/", "tags/", "remotes/")) \
-                    or d.startswith("-") or "//" in d or d.endswith("/"):
-                self.block("push_plain", r)
-            if d.casefold() in prot:
-                self.block("push_main", dst)
-
-    def git_out(self, cwd, args, ok_fail=False):
-        if not self.root(cwd):
-            return ""
-        rc, out, err = run(["git", "-C", cwd] + args)
-        if rc != 0 and not ok_fail and not (rc == 1 and args[0] == "config"):
-            if args[0] == "symbolic-ref":
-                return ""
-            self.block("error", "git " + args[0])
-        return out.strip() if rc == 0 else ""
-
-    # ---------------------------------------------------------------- gh
-
-    def gh(self, args, cwd):
-        if not args:
+    def gh(self, args, cwd, assigns, depth):
+        if not args or not self.marked(cwd):
             return
-        if args[0].dynamic:
-            raise Unclear("gh " + args[0].text)
-        top = args[0].text.casefold()
-        if top in ("--version", "--help", "help", "version"):
+        env = dict(os.environ, **self.env)
+        for a in assigns:
+            k, _, v = a.text.partition("=")
+            if k.startswith("GH_"):
+                if a.dynamic:
+                    raise Block("unclear", k)
+                env[k] = v
+        top = args[0]
+        if top.dynamic:
+            raise Block("unclear", "gh " + top.text)
+        t = top.text.casefold()
+        if t not in GH_TOPS and not t.startswith("-"):
+            for line in run(["gh", "alias", "list"], cwd=cwd, env=env)[1].splitlines():
+                k, _, v = line.partition(":")
+                if k.strip() == top.text and v.strip():
+                    v = v.strip().strip("'\"")
+                    if v.startswith("!"):
+                        return self.nested(v[1:] + " " + " ".join(shlex.quote(w.text) for w in args[1:]),
+                                           any(w.dynamic for w in args[1:]), cwd, depth)
+                    return self.gh([Word.of(x) for x in shlex.split(v)] + args[1:], cwd, assigns, depth + 1) \
+                        if depth < 4 else None
             return
-        if top not in GH:
-            raise Unclear("gh " + args[0].text)
-        if top == "api":
-            return self.api(args[1:], cwd)
-        rest, repo = args[1:], None
-        while rest and rest[0].text in ("-R", "--repo") and len(rest) > 1:
-            if rest[1].dynamic:
-                raise Unclear("gh -R")
-            repo, rest = rest[1].text, rest[2:]
-        if GH[top] is None:
-            return
-        if not rest or rest[0].dynamic or rest[0].text.casefold() not in GH[top]:
-            raise Unclear("gh %s %s" % (top, rest[0].text if rest else ""))
-        if top == "pr" and rest[0].text.casefold() == "merge":
-            self.merge(rest[1:], repo, cwd)
+        rest = args[1:]
+        if t == "pr" and rest and rest[0].text == "merge":
+            self.pr_merge(rest[1:], cwd, env)
+        elif t == "api":
+            self.api(rest, cwd, env)
 
-    def merge(self, args, repo, cwd):
-        sel, head, j = None, None, 0
+    def pr_merge(self, args, cwd, env):
+        sel, repo, head, j = None, None, None, 0
         while j < len(args):
             w = args[j]
             if w.dynamic:
-                raise Unclear("gh pr merge " + w.text)
+                raise Block("unclear", "gh pr merge " + w.text)
             t, val = w.text, None
             if t.startswith("--") and "=" in t:
                 t, val = t.split("=", 1)
             if t in MERGE_VALUE:
                 if val is None:
-                    if j + 1 >= len(args) or args[j + 1].dynamic:
-                        raise Unclear("gh pr merge " + t)
-                    val, j = args[j + 1].text, j + 1
+                    j += 1
+                    val = args[j].text if j < len(args) else ""
                 if t in ("-R", "--repo"):
                     repo = val
-                if t == "--match-head-commit":
+                elif t == "--match-head-commit":
                     head = val
-            elif t in MERGE_BOOL:
-                pass
-            elif t.startswith("-"):
-                self.block("github_write", "gh pr merge " + t)
-            elif sel is None:
+            elif t in ("-d", "--delete-branch"):
+                raise Block("force", "gh pr merge " + t)
+            elif t == "--disable-auto":
+                return
+            elif not t.startswith("-"):
                 sel = t
-            else:
-                raise Unclear("gh pr merge " + t)
             j += 1
-        if not cwd and not repo:
-            raise Unclear("gh pr merge (thư mục không rõ)")
-        self.merge_check(sel, repo, head, cwd)
+        args = ["gh", "pr", "view"] + ([sel] if sel else []) + (["-R", repo] if repo else []) + ["--json", "number,url"]
+        rc, out, err = run(args, cwd=cwd, env=env)
+        try:
+            v = json.loads(out)
+            m = re.match(r"^https://[^/]+/([^/]+/[^/]+)/pull/(\d+)", v["url"])
+            full, number = m.group(1), m.group(2)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Block("merge_check", (err.strip() or "gh pr view")[:120])
+        self.merge_check(full, number, head, cwd, env=env)
 
-    def merge_check(self, sel, repo, head, cwd):
-        """The checks of a merge of PR sel (a number, a PR URL, a branch, or None for the current branch) of repo (None: the
-        session's origin), pinned to head; the same for `gh pr merge` and its REST spelling."""
-        if not head or not re.match(r"^[0-9a-f]{40}$", head.casefold()):
-            self.block("head_missing")
-        where = cwd if self.root(cwd) else self.home
-        url = re.match(r"^https://[^/]+/([^/]+/[^/]+)/pull/(\d+)/?$", sel or "")
-        if url:
-            repo, sel = url.group(1), url.group(2)
-        if not repo:
-            if run(["git", "-C", where, "remote"])[1].split() != ["origin"]:  # gh would pick among several remotes itself
-                raise itlib.Fail("gh pr merge without -R needs a repo whose only remote is origin")
-            repo = self.origin_repo(where)
-        if not sel:
-            sel = run(["git", "-C", where, "branch", "--show-current"])[1].strip()
-            if not sel:
-                raise itlib.Fail("no current branch")
-        facts = pr_facts(sel, repo, cwd=where)
-        if facts["head"].casefold() != head.casefold():
-            self.block("head_moved", facts["number"], facts["head"][:7])
-        if len(facts["files"]) != facts["changed"]:
-            self.block("files", facts["number"], facts["changed"], len(facts["files"]))
-        root = self.root(cwd) or self.root(self.home)
-        cfg = itlib.config(root)
-        hits = itlib.danger_of(facts["files"], itlib.deny_globs(root, cfg))
-        if hits and self.agent:
-            self.block("agent_merge", facts["number"], ", ".join(hits[:5]))
-        reviewers = itlib.logins(cfg)
-        if hits and not itlib.it_approved(facts["reviews"], reviewers, facts["head"], facts["author"]):
-            self.block("merge", facts["number"], ", ".join(hits[:5]),
-                       " (%s)" % ", ".join("@" + r for r in reviewers) if reviewers else "")
-
-    def api(self, args, cwd):
-        endpoint, fields, method, writes, j = None, [], None, [], 0
+    def api(self, args, cwd, env):
+        endpoint, method, fields, hidden, j = None, None, [], False, 0
         while j < len(args):
             w = args[j]
-            if w.dynamic:
-                raise Unclear("gh api " + w.text)
             t, val = w.text, None
             if t.startswith("--") and "=" in t:
                 t, val = t.split("=", 1)
-            if t in API_VALUE or t in API_FIELD or t == "--input":
+            if t in API_VALUE:
                 if val is None:
-                    if j + 1 >= len(args) or args[j + 1].dynamic:
-                        raise Unclear("gh api " + t)
-                    val, j = args[j + 1].text, j + 1
+                    j += 1
+                    nxt = args[j] if j < len(args) else Word.of("")
+                    val, dyn = nxt.text, nxt.dynamic
+                else:
+                    dyn = w.dynamic
+                hidden = hidden or dyn or t == "--input"
                 if t in ("-X", "--method"):
-                    if method is not None:
-                        raise Unclear("gh api " + t)
                     method = val.upper()
-                if t in ("--input", "-H", "--header", "--hostname"):
-                    writes.append(t)  # a read may carry these; a write may not
-                if t in API_FIELD:
-                    fields.append((t, val))
-            elif t in API_BOOL:
-                pass
-            elif t.startswith("-"):
-                raise Unclear("gh api " + t)
-            elif endpoint is None:
-                endpoint = t
-            else:
-                raise Unclear("gh api " + t)
+                elif t in ("-f", "-F", "--field", "--raw-field"):
+                    fields.append(val)
+                    hidden = hidden or t in ("-F", "--field") and "=@" in val
+            elif not t.startswith("-") and endpoint is None:
+                endpoint, hidden = t, hidden or w.dynamic
             j += 1
         if endpoint is None:
-            raise Unclear("gh api")
-        if method in (None, "GET") and "--input" not in writes:
-            if not fields:
-                return
-            if endpoint.strip("/").casefold() == "graphql":
-                for _, f in fields:
-                    v = f.split("=", 1)[-1]
-                    if v.startswith("@") or "mutation" in unicodedata.normalize("NFKC", f).casefold():
-                        self.block("github_write", "gh api graphql mutation")
-                return
-        self.rest_write(endpoint, method or "POST", fields, writes, cwd)
+            return
+        ep = re.sub(r"^(?:https://api\.github\.com)?/+", "", endpoint)
+        if ep.casefold().startswith("graphql"):
+            if hidden or any("mutation" in f.casefold() for f in fields):
+                raise Block("api_write", "gh api graphql mutation")
+            return
+        method = method or ("POST" if fields or hidden else "GET")
+        if method == "GET":
+            return
+        if "{owner}" in ep or "{repo}" in ep:
+            full = itlib.repo_of(run(["git", "-C", cwd or self.cwd, "config", "--get", "remote.origin.url"])[1])
+            ep = ep.replace("{owner}/{repo}", full).replace("{owner}", full.split("/")[0]).replace("{repo}", full.split("/")[-1])
+        if hidden and ("$" in endpoint or re.search(r"merge|refs|contents", ep, re.I)):
+            raise Block("unclear", "gh api " + endpoint)
+        if API_REFS.match(ep):
+            raise Block("api_write", "gh api -X %s %s" % (method, ep))
+        m = API_MERGE.match(ep)
+        if m:
+            sha = next((f.split("=", 1)[1] for f in fields if f.startswith("sha=")), None)
+            self.merge_check(m.group(1), m.group(2), sha, cwd, env=env)
 
-    def rest_write(self, endpoint, method, fields, writes, cwd):
-        """A REST write passes only as the spelling of a gh pr action this hook allows (REST_WRITES), on the session's origin
-        repo, with the fields that action takes; a file it sends must lie in the agent's scratch folder."""
-        m = re.match(r"^/?repos/([^/]+/[^/]+)/(.+)$", endpoint)
-        rule = m and next((r for r in REST_WRITES if r[0] == method and re.match("^%s$" % r[1], m.group(2))), None)
-        if not rule or writes:
-            self.block("github_write", "gh api -X %s %s" % (method, endpoint))
-        if not cwd:
-            raise Unclear("gh api (thư mục không rõ)")
-        if m.group(1).casefold() != self.origin_repo(cwd).casefold():
-            self.block("github_write", "gh api %s (repo khác origin)" % endpoint)
-        vals = {}
-        for t, f in fields:
-            k, sep, v = f.partition("=")
-            if not sep or k not in rule[2] or k in vals and not k.endswith("[]") or \
-                    t in ("-F", "--field") and v.startswith("@") and not scratch_file(v[1:], cwd):
-                self.block("github_write", "gh api %s %s" % (endpoint, f[:60]))
-            vals[k] = v
-        if rule[1].endswith("/merge"):
-            if vals.get("merge_method", "merge") not in ("merge", "squash", "rebase"):
-                self.block("github_write", "gh api %s merge_method" % endpoint)
-            self.merge_check(m.group(2).split("/")[1], m.group(1), vals.get("sha"), cwd)
-
-    def origin_repo(self, cwd):
-        """owner/name of the remote origin of cwd's repo, the one repo a REST write may target."""
-        root = self.root(cwd)
-        rc, out, _ = run(["git", "-C", root, "config", "--get", "remote.origin.url"]) if root else (1, "", "")
-        repo = itlib.repo_of(out) if rc == 0 else ""
-        if not repo:
-            raise itlib.Fail("no GitHub remote origin")
-        return repo
+    def merge_check(self, full, number, head, cwd, env=None, pin=True):
+        """H6: the PR's files from the REST API against the IT-review globs; a merge pins the head it was checked at."""
+        root = self.marked(cwd)
+        if not root:
+            return
+        err = err2 = ""
+        try:
+            globs = itlib.deny_globs(root)
+            rc, out, err = run(["gh", "api", "repos/%s/pulls/%s" % (full, number)], cwd=cwd, env=env)
+            pull = json.loads(out) if rc == 0 else None
+            sha, count = pull["head"]["sha"], pull["changed_files"]
+            rc, out, err2 = run(["gh", "api", "--paginate", "repos/%s/pulls/%s/files?per_page=100" % (full, number)],
+                                cwd=cwd, env=env)
+            files = [f for page in itlib.json_values(out) for f in page] if rc == 0 else None
+            hits = itlib.danger_of(files, globs)
+        except (itlib.Fail, ValueError, KeyError, TypeError):
+            raise Block("merge_check", (err + err2).strip()[:120] or "PR #%s" % number)
+        if len(files) != count:
+            raise Block("merge_check", "chỉ đọc được %s trên %s file" % (len(files), count))
+        if hits:
+            raise Block("merge_it", number, ", ".join(hits[:5]))
+        if pin and (not head or head.casefold() != sha.casefold()):
+            raise Block("merge_pin", sha)
 
 
 # -------------------------------------------------------------------- tokenizer
 
 class Word:
-    __slots__ = ("text", "dynamic", "quoted_head")
+    __slots__ = ("text", "dynamic", "quoted")
 
     def __init__(self):
-        self.text, self.dynamic, self.quoted_head = "", False, False
+        self.text, self.dynamic, self.quoted = "", False, False
 
-
-def split(cmd):
-    """[(words, redirects)] per simple command, splitting on ; & | && || newline ( ) and standalone { }. Each Word carries its text
-    after quote removal and whether it holds an expansion ($VAR). Raises Unclear on anything it does not read exactly: command or
-    process substitution, a here-document, an unclosed quote, brace expansion, a backslash-newline inside a word."""
-    segs, words, redirects = [], [], []
-    w, pending_redirect = None, False
-    i, n = 0, len(cmd)
-
-    def end_word():
-        nonlocal w, pending_redirect, words, redirects
-        if w is not None:
-            if pending_redirect:
-                redirects.append(w)
-                pending_redirect = False
-            elif w.text in ("{", "}") and not w.quoted_head:  # a group: the command before it ends here (coproc NAME { ...)
-                if words or redirects:
-                    segs.append((words, redirects))
-                words, redirects = [], []
-            elif w.text == "!" and not words:
-                pass
-            else:
-                words.append(w)
-            w = None
-
-    def end_seg():
-        nonlocal words, redirects
-        end_word()
-        if pending_redirect:
-            raise Unclear("chuyển hướng thiếu đích")
-        if words or redirects:
-            segs.append((words, redirects))
-        words, redirects = [], []
-
-    def cur():
-        nonlocal w
-        if w is None:
-            w = Word()
+    @classmethod
+    def of(cls, text, dynamic=False):
+        w = cls()
+        w.text, w.dynamic = text, dynamic
         return w
 
-    while i < n:
-        c = cmd[i]
-        if c in " \t":
-            end_word()
-            i += 1
-        elif c in "\n;&|()":
-            end_seg()
-            i += 1
-        elif c == "#" and w is None:
-            while i < n and cmd[i] != "\n":
-                i += 1
-        elif c == "'":
-            j = cmd.find("'", i + 1)
-            if j < 0:
-                raise Unclear("thiếu dấu nháy")
-            x = cur()
-            if not x.text:
-                x.quoted_head = True
-            x.text += cmd[i + 1:j]
-            i = j + 1
-        elif c == '"':
-            x = cur()
-            if not x.text:
-                x.quoted_head = True
-            i += 1
-            while True:
-                if i >= n:
-                    raise Unclear("thiếu dấu nháy")
-                c = cmd[i]
-                if c == '"':
-                    i += 1
-                    break
-                if c == "`" or (c == "$" and i + 1 < n and cmd[i + 1] == "("):
-                    raise Unclear("lệnh lồng")
-                if c == "$":
-                    x.dynamic = True
-                if c == "\\" and i + 1 < n and cmd[i + 1] in '$`"\\':
-                    x.text += cmd[i + 1]
-                    i += 2
-                    continue
-                if c == "\\" and i + 1 < n and cmd[i + 1] == "\n":
-                    raise Unclear("xuống dòng trong chữ")
-                x.text += c
-                i += 1
-        elif c == "\\":
-            if i + 1 >= n:
-                raise Unclear("dấu \\ cuối lệnh")
-            if cmd[i + 1] == "\n":
-                if w is not None:
-                    raise Unclear("xuống dòng trong chữ")
-                i += 2
-                continue
-            cur().text += cmd[i + 1]
-            i += 2
-        elif c == "`" or (c == "$" and i + 1 < n and cmd[i + 1] in "(") or (c in "<>" and i + 1 < n and cmd[i + 1] == "("):
-            raise Unclear("lệnh lồng")
-        elif c == "$":
-            if i + 1 < n and cmd[i + 1] == "'":
-                raise Unclear("$'...'")
-            cur().dynamic = True
-            cur().text += c
-            i += 1
-        elif c in "<>":
-            if w is not None and re.fullmatch(r"\d+", w.text) and not w.quoted_head:
-                w = None  # a file descriptor number before a redirection
-            else:
-                end_word()
-            j = i
-            while j < n and cmd[j] in "<>&|":
-                j += 1
-            op = cmd[i:j]
-            if op.startswith("<<"):
-                raise Unclear("here-document")
-            i = j
-            if op.endswith("&"):
-                k = i
-                while k < n and (cmd[k].isdigit() or cmd[k] == "-"):
-                    k += 1
-                if k > i:
-                    i = k
-                    continue
-            pending_redirect = True
-        elif c == "{" and (w is not None or i + 1 < n and cmd[i + 1] not in " \t\n;&|()"):
-            j = i + 1
-            while j < n and cmd[j] not in "{} \t\n;&|()<>'\"`\\$":
-                j += 1
-            if j >= n or cmd[j] != "}" or "," in cmd[i:j] or ".." in cmd[i:j]:
-                raise Unclear("ngoặc nhọn trong chữ")
-            cur().text += cmd[i:j + 1]  # {} @{u} HEAD@{1}: bash keeps these as they are
-            i = j + 1
-        else:
-            cur().text += c
-            i += 1
-    end_seg()
-    return segs
 
+class Seg:
+    __slots__ = ("words", "redirects")
+
+    def __init__(self, words, redirects):
+        self.words, self.redirects = words, redirects  # redirects: [(operator, Word)]
+
+
+def parse(cmd):
+    """[Seg] for every simple command in cmd, in the order the shell starts them: a command or process substitution's commands
+    come before the command holding it. A word holding an expansion ($X, $(…), `…`, $'…', a brace list) is dynamic.
+    Here-document bodies are data. Raises Unclear on what it cannot read (an unclosed quote, a here-document with
+    substitutions inside)."""
+    p = Parser(cmd)
+    end = p.run(0, None)
+    if end < len(cmd):
+        raise Unclear("thừa dấu )")
+    return p.out
+
+
+class Parser:
+    def __init__(self, cmd):
+        self.s, self.out, self.docs = cmd, [], []
+
+    def heredocs(self, i):
+        """Skip the bodies of the here-documents opened on the line that just ended; returns the index after them."""
+        s = self.s
+        for delim, tabs, quoted in self.docs:
+            while i <= len(s):
+                j = s.find("\n", i)
+                j = len(s) if j < 0 else j
+                line = s[i:j]
+                i = j + 1
+                if (line.lstrip("\t") if tabs else line) == delim:
+                    break
+                if not quoted and ("$(" in line or "`" in line):
+                    raise Unclear("here-document có lệnh lồng")
+        self.docs = []
+        return i
+
+    def word_at(self, i):
+        """A plain word (quotes removed) starting at i, for a here-document delimiter; (text, quoted, index after)."""
+        s, n, out, quoted = self.s, len(self.s), "", False
+        while i < n and s[i] in " \t":
+            i += 1
+        while i < n and s[i] not in " \t\n;&|()<>":
+            if s[i] in "'\"":
+                j = s.find(s[i], i + 1)
+                if j < 0:
+                    raise Unclear("thiếu dấu nháy")
+                out, quoted, i = out + s[i + 1:j], True, j + 1
+            elif s[i] == "\\" and i + 1 < n:
+                out, quoted, i = out + s[i + 1], True, i + 2
+            else:
+                out, i = out + s[i], i + 1
+        return out, quoted, i
+
+    def run(self, i, closing):
+        s, n = self.s, len(self.s)
+        st = {"words": [], "redirects": [], "w": None, "op": None}
+
+        def end_word():
+            w = st["w"]
+            if w is not None:
+                if st["op"]:
+                    st["redirects"].append((st["op"], w))
+                    st["op"] = None
+                elif w.text in ("{", "}") and not w.quoted:
+                    end_seg()
+                else:
+                    st["words"].append(w)
+                st["w"] = None
+
+        def end_seg():
+            end_word()
+            if st["words"] or st["redirects"]:
+                self.out.append(Seg(st["words"], st["redirects"]))
+            st["words"], st["redirects"] = [], []
+
+        def cur():
+            if st["w"] is None:
+                st["w"] = Word()
+            return st["w"]
+
+        def sub(j):
+            """A substitution starting at j ($( or `), parsed into self.out; returns the index after it."""
+            if s[j] == "`":
+                k = j + 1
+                while k < n and s[k] != "`":
+                    k += 2 if s[k] == "\\" else 1
+                if k >= n:
+                    raise Unclear("thiếu dấu `")
+                inner = Parser(s[j + 1:k].replace("\\`", "`"))
+                inner.run(0, None)
+                self.out.extend(inner.out)
+                return k + 1
+            saved = self.docs
+            self.docs = []
+            k = self.run(j + 2, ")")
+            self.docs = saved
+            return k
+
+        depth = 0
+        while i < n:
+            c = s[i]
+            if c == "\n":
+                end_seg()
+                i = self.heredocs(i + 1)
+            elif c in " \t":
+                end_word()
+                i += 1
+            elif c in ";&|":
+                end_seg()
+                i += 1
+            elif c == "(" and st["w"] is None:
+                end_seg()
+                depth += 1
+                i += 1
+            elif c == ")":
+                end_seg()
+                if depth:
+                    depth -= 1
+                elif closing == ")":
+                    return i + 1
+                i += 1
+            elif c == "#" and st["w"] is None:
+                while i < n and s[i] != "\n":
+                    i += 1
+            elif c == "'":
+                j = s.find("'", i + 1)
+                if j < 0:
+                    raise Unclear("thiếu dấu nháy")
+                x = cur()
+                x.quoted = x.quoted or not x.text
+                x.text += s[i + 1:j]
+                i = j + 1
+            elif c == '"':
+                x = cur()
+                x.quoted = x.quoted or not x.text
+                i += 1
+                while True:
+                    if i >= n:
+                        raise Unclear("thiếu dấu nháy")
+                    c = s[i]
+                    if c == '"':
+                        i += 1
+                        break
+                    if c == "`" or c == "$" and s[i + 1:i + 2] == "(":
+                        x.dynamic, i = True, sub(i)
+                        continue
+                    if c == "$":
+                        x.dynamic = True
+                    if c == "\\" and s[i + 1:i + 2] in ('$', '`', '"', '\\', '\n'):
+                        x.text += s[i + 1] if s[i + 1] != "\n" else ""
+                        i += 2
+                        continue
+                    x.text += c
+                    i += 1
+            elif c == "\\":
+                if i + 1 >= n:
+                    i += 1
+                elif s[i + 1] == "\n":
+                    i += 2
+                else:
+                    cur().text += s[i + 1]
+                    i += 2
+            elif c == "`" or c == "$" and s[i + 1:i + 2] == "(" or c in "<>" and s[i + 1:i + 2] == "(":
+                x = cur()
+                x.dynamic = True
+                x.text += "$"
+                i = sub(i)
+            elif c == "$" and s[i + 1:i + 2] == "'":
+                j = i + 2
+                while j < n and s[j] != "'":
+                    j += 2 if s[j] == "\\" else 1
+                if j >= n:
+                    raise Unclear("thiếu dấu nháy")
+                x = cur()
+                x.dynamic, x.text = True, x.text + s[i:j + 1]
+                i = j + 1
+            elif c == "$":
+                x = cur()
+                x.dynamic, x.text = True, x.text + c
+                i += 1
+            elif c in "<>":
+                if st["w"] is not None and re.fullmatch(r"\d+", st["w"].text) and not st["w"].quoted:
+                    st["w"] = None  # a file descriptor number
+                else:
+                    end_word()
+                j = i
+                while j < n and s[j] in "<>&|":
+                    j += 1
+                op, i = s[i:j], j
+                if op.startswith("<<") and not op.startswith("<<<"):
+                    delim, quoted, i = self.word_at(i + (1 if s[i:i + 1] == "-" else 0))
+                    self.docs.append((delim, op == "<<-" or s[j:j + 1] == "-", quoted))
+                    continue
+                if op.endswith("&"):
+                    k = i
+                    while k < n and (s[k].isdigit() or s[k] == "-"):
+                        k += 1
+                    if k > i:
+                        i = k
+                        continue
+                st["op"] = op
+            elif c == "{" and (st["w"] is not None or i + 1 < n and s[i + 1] not in " \t\n;&|()"):
+                j = i + 1
+                while j < n and s[j] not in "{} \t\n;&|()<>'\"`\\$":
+                    j += 1
+                x = cur()
+                if j < n and s[j] == "}":
+                    x.text += s[i:j + 1]  # {} @{u} HEAD@{1}, or a brace list bash expands
+                    x.dynamic = x.dynamic or "," in s[i:j] or ".." in s[i:j]
+                    i = j + 1
+                else:
+                    x.text += c
+                    i += 1
+            else:
+                cur().text += c
+                i += 1
+        if closing:
+            raise Unclear("thiếu dấu )")
+        end_seg()
+        if st["op"]:
+            raise Unclear("chuyển hướng thiếu đích")
+        return i
+
+
+def fallback(d):
+    """On the hook's own failure: block a call in a marked repo that names a push, a merge or an IT folder."""
+    try:
+        ti, cwd = d.get("tool_input") or {}, d.get("cwd") or ""
+        root = repo_root(cwd)
+        if not root or not itlib.marked(root):
+            return False
+        text = " ".join(str(v) for v in ti.values())
+        return bool(SENSITIVE.search(flat(text)) or IT_TEXT.search(" " + text) or PUSH_WORD.search(flat(text)))
+    except Exception:
+        return False
 
 
 def main():
     try:
         d = json.loads(sys.stdin.buffer.read(4 * 1024 * 1024).decode("utf-8"))
+        if not isinstance(d, dict):
+            return 0
     except Exception:
-        return 0  # fail open: not this hook's input
-    g = Guard()
+        return 0  # not this hook's input
     try:
-        g.decide(d)
+        Hook(d).decide()
         return 0
     except Block as e:
-        sys.stderr.write(g.say("head") + str(e) + "\n")
+        sys.stderr.write("Rào IT chặn: %s\n" % e)
         return BLOCK_EXIT
-    except Exception:  # fail open on its own failure: it runs for everyone and must not stop unrelated work
+    except Exception:
+        if fallback(d):
+            sys.stderr.write("Rào IT chặn: %s\n" % MSG["error"])
+            return BLOCK_EXIT
         return 0
 
 

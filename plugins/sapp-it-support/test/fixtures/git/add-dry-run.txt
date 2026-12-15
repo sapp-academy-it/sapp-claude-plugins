@@ -1,4 +1,0 @@
-remove 'gone.txt'
-add 'sub dir/báo cáo.txt'
-add 'top.txt'
-add 'we"ird.txt'

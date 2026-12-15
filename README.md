@@ -46,41 +46,9 @@ Lựa chọn giao diện, kể cả việc bật hoặc tắt, được lưu và
 
 ## sapp-it-support
 
-`sapp-it-support` giúp mọi nhân viên SAPP làm việc với Git và GitHub mà không cần học Git: chỉ cần nói với Claude.
+`sapp-it-support` giúp mọi nhân viên SAPP làm việc với Git và GitHub mà không cần học Git: agent `it-support` lưu việc, gửi PR, merge PR thường và chuyển PR cần IT duyệt cho IT, ở mọi môi trường (máy, ứng dụng desktop, phiên cloud), kể cả khi máy không có `gh`. Trong repo IT đã cài, hook của nó giữ các luật cứng (không đẩy lên nhánh chính, không sửa cấu hình IT, không lưu mật khẩu, không merge PR vùng IT).
 
-Cho nhân viên:
-
-- **Agent `it-support`** làm hết phần Git bằng lời thường: "lưu việc giúp tôi", "gửi lên", "kiểm tra và merge", "tôi muốn làm việc khác trong lúc chờ IT", "cập nhật với nhánh chính", "kiểm tra lỗi". PR thường được merge sau khi các bước kiểm tự động qua. PR chạm phần cấu hình (`.claude`, `hooks`, `.github`, cài đặt, quyền) được gắn nhãn `can-it-duyet`, IT được gọi tên trong PR, và agent không bao giờ tự merge PR đó.
-- **Skill `sapp-github-guide`**: luật đóng góp tối thiểu, luật an toàn dữ liệu (không lưu mật khẩu, dữ liệu khách hàng, dữ liệu cá nhân; không chép email hay số điện thoại khách từ HubSpot ra file), Git giải thích đơn giản, tổ chức GitHub `sapp-academy-ai` của các repo phòng ban, và tin nhắn mẫu xin IT thêm vào tổ chức.
-
-Hook của plugin xét lệnh trước khi Claude chạy:
-
-| | Ở đâu | Chặn gì |
-| :--- | :--- | :--- |
-| Lưu file nguy hiểm | mọi repo | `git add`, `git commit` đưa vào bản lưu một file trông như mật khẩu, khoá hay token (`.env`, khoá riêng, `ghp_…`, `github_pat_…`, `sk-…`, `AKIA…`, `xox?-…`) hay file lớn hơn 50 MB |
-| Merge và đẩy nguy hiểm | chỉ repo IT đã cài (có file `.vibemaestro/it-support.json`), và mọi lệnh của agent `it-support` | merge PR chạm vùng cần IT duyệt khi chưa có người duyệt IT Approve trên bản mới nhất; mọi lệnh đẩy trừ `git push -u origin <nhánh làm việc>` (không lên nhánh chính, không đẩy ép, không đẩy hàng loạt); đổi cài đặt Git ngoài vài khoá; sửa thẳng thư mục `.git` hay thư mục cài plugin của Claude Code; ghi lên GitHub bằng `curl`, `wget`, hay `gh api` ngoài bốn lệnh REST của agent (tạo PR, bình luận, gắn nhãn, merge xét như `gh pr merge`) trên đúng repo `origin`; lệnh gián tiếp nhắc git hay gh mà hook không đọc rõ được |
-
-Hook **không bao giờ** chặn:
-
-- lệnh không nhắc `git`, `gh`, `curl`, `wget` hay lệnh web (chạy `npm`, script Python, xem hay sửa file ngoài thư mục `.git`…): đi qua ngay;
-- khi chính hook gặp lỗi: máy không có Python 3.9 trở lên, không có `sh`, hook quá thời gian hay hỏng. Lệnh vẫn chạy, máy không bị khoá. Lớp chặn chặt (chặn cả khi lỗi) là hook riêng IT cài vào từng repo phòng ban.
-
-Giới hạn:
-
-- Nút Merge trên trang GitHub không bị chặn: tổ chức của các repo phòng ban dùng gói Free, không có luật bảo vệ nhánh.
-- Chat trên claude.ai không có hook: các chặn trên chỉ có trong Claude Code.
-- Hook đọc chữ của lệnh, và chỉ lệnh có nhắc git, gh, curl, wget. Một chương trình Claude tự viết rồi chạy (một file script là đủ) vẫn dùng được token GitHub trên máy; lệnh không nhắc các chữ đó (ví dụ qua biến hay ký tự đại diện) đi qua plugin này, hook riêng của repo mới chặn.
-- Phần chặn merge và đẩy theo dấu `.vibemaestro/it-support.json` trong thư mục đang làm: xoá dấu, chuyển sang nhánh không có dấu, hay đẩy từ một bản clone khác không có dấu thì phần này không chạy.
-- Trong repo IT đã cài, một lệnh có nhắc git mà nối với script Python có chữ như `token`, `http`, `request` bị coi là không rõ: chạy script riêng, không nối với lệnh git.
-- Trên Windows, hook xét tool Bash (chạy qua Git Bash), không xét tool PowerShell riêng.
-- Trong repo IT đã cài, lệnh lưu viết kiểu `git commit -m "$(…)"` (hay `gh pr create --body "$(…)"`) bị coi là không rõ: nói "nhờ it-support lưu việc". Một chương trình lạ chạy git hộ (`npx -c 'git …'`, `setsid git …`, `fd -x git …`, `less +'!git …'`) cũng bị coi là không rõ. Một thư mục hook không biết chắc (`cd $D`) giữ trạng thái của thư mục trước đó.
-- Lệnh không có chữ git, gh, curl hay wget đi qua bộ lọc đầu (`$G push origin main`, `rg --pre ./x.sh foo`), và `http PUT …` của httpie tới GitHub không bị chặn: hook riêng của repo và review trên GitHub là lưới sau.
-- `git merge main` (hay `origin/main`) trên nhánh làm việc được phép: nó chỉ đổi nhánh làm việc trên máy, không đụng nhánh chính.
-- `gh … -R <repo>` gọi từ một thư mục khác không được xét như repo đó.
-- Một symlink tạo ra rồi dùng ngay trong cùng một lệnh (ví dụ trong một repo vừa clone) không được hook lần theo: ghi qua nó vào `.git` hay vào thư mục cài plugin không bị thấy. Vì vậy script trợ giúp chỉ được tin khi lệnh gọi nó đứng một mình, không có biến môi trường (`BASH_ENV=…`, `PYTHONPATH=…`) hay lệnh bọc (`env`, `nohup`) phía trước. Ghi vào thư mục cài plugin chỉ bị chặn ở lệnh hook có xét (mọi lệnh của agent `it-support`, lệnh của phiên chính có nhắc git hay gh).
-- Phần chặn lưu secret xét file trên máy; nội dung đến từ commit hay bản vá khác (`git am`, `cherry-pick`, `merge`) không được quét.
-
-Hợp đồng giữa plugin và bộ cài của IT (file dấu, vùng cần IT duyệt): [`plugins/sapp-it-support/references/contract.md`](plugins/sapp-it-support/references/contract.md).
+Chi tiết, luật cứng và giới hạn: [`plugins/sapp-it-support/README.md`](plugins/sapp-it-support/README.md).
 
 ## sapp-session
 

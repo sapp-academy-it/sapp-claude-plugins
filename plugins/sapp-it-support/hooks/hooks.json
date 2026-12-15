@@ -1,13 +1,13 @@
 {
-  "description": "sapp-it-support: chặn lưu secret hay file quá lớn ở mọi repo; trong repo có dấu IT (.vibemaestro/it-support.json) chặn merge, đẩy và ghi GitHub nguy hiểm. Chỉ xét lệnh Bash nhắc git, gh, curl, wget và việc sửa file trong thư mục .git; lỗi của chính hook thì cho qua.",
+  "description": "sapp-it-support: luật cứng trong repo có dấu IT (.vibemaestro/it-support.json): không đẩy lên nhánh chính, không đẩy ép hay xoá nhánh trên GitHub, không sửa .claude/, .vibemaestro/, .git/ của repo, quét mật khẩu trước commit và push, Claude không merge PR chạm vùng cần IT duyệt. Repo không có dấu: không làm gì.",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*__merge_pull_request",
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/py.sh\" hook.py",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/py.sh\"",
             "timeout": 120
           }
         ]
