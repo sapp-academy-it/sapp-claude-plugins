@@ -80,3 +80,43 @@ Token đầu ra của một mô hình, theo phiên (chưa chạy thử):
 Bản ghi từ 0.2.0 giữ các field phẳng cũ (`attributes.ctx.<loại>.chars|tokens`, `attributes.model.<mã mô hình>.requests|output_tokens`),
 nên một truy vấn trải qua cả hai giai đoạn phải đọc cả hai dạng; `scope.version` (0.2.1 trở đi đúng bằng phiên bản plugin) tách
 hai giai đoạn.
+
+## Subagent và số tệp đọc mỗi lượt (`agents`, `reads`) từ sapp-session 0.3.0
+
+Spec: kb/specs/2026-12-16-sc-session-habits.md
+
+**Chưa chạy thử.** Từ 0.3.0 bản ghi `sapp.session_context` có thêm hai thuộc tính lồng nhau:
+
+- `agents` (`<mã mô hình thật>` → `calls`, `named`, `unnamed`, `unnamed_custom`, `skill`, `no_skill`): mỗi subagent là một lần gọi.
+  `unnamed` nghĩa là lời gọi không nêu mô hình; một agent tự định nghĩa có thể đã chốt mô hình trong tệp định nghĩa, việc đó không
+  thấy được. `no_skill` nghĩa là subagent không gọi công cụ Skill lần nào; skill nạp sẵn bởi tệp định nghĩa của agent thì không
+  thấy. Lời gọi hay tệp meta không tìm thấy hoặc không đọc được thì chỉ tính vào `calls`, nên `named + unnamed <= calls`;
+  `skill + no_skill = calls`. Vắng khi phiên không có subagent nào đã gọi API.
+- `reads` (`turn_max`, `total`, `session`): số tệp khác nhau đọc bằng Read, chỉ phiên chính. Đây là mức tối thiểu: tệp đọc qua
+  Bash không được đếm. Luôn có; phiên không đọc gì thì cả ba là 0.
+
+Việc hai map vào Axiom chưa được chứng minh: coordinator thử trên org 1 sau khi gộp.
+
+Số subagent chạy Opus mà lời gọi không nêu mô hình, theo phiên (chưa chạy thử):
+
+```kusto
+['claude-logs']
+| where ['attributes.event.name'] == "sapp.session_context"
+| extend session_id = tostring(['attributes.session.id']),
+    opus_unnamed = tolong(['attributes.agents']['claude-opus-5-5']['unnamed'])
+| summarize arg_max(tolong(['attributes.seq']), opus_unnamed) by session_id
+| where opus_unnamed > 0
+```
+
+Phiên có một lượt đọc nhiều tệp nhất (chưa chạy thử):
+
+```kusto
+['claude-logs']
+| where ['attributes.event.name'] == "sapp.session_context"
+| extend session_id = tostring(['attributes.session.id']),
+    turn_max = tolong(['attributes.reads']['turn_max']), read_session = tolong(['attributes.reads']['session'])
+| summarize arg_max(tolong(['attributes.seq']), turn_max, read_session) by session_id
+| order by turn_max desc
+```
+
+Bản ghi trước 0.3.0 không có `agents` và `reads`: lọc theo `scope.version`.

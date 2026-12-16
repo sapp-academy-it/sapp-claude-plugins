@@ -13,6 +13,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import ssl
 import subprocess
 import sys
@@ -25,7 +26,7 @@ import urllib.parse
 import urllib.request
 
 EVENT = "sapp.session_title"
-VERSION = "0.2.1"  # equal to .claude-plugin/plugin.json, a test holds them together
+VERSION = "0.3.0"  # equal to .claude-plugin/plugin.json, a test holds them together
 MAX_TITLE = 120
 TIMEOUT = 2  # seconds per network step; the send hook runs in the background
 DEADLINE = 3  # seconds for the whole request: DNS, connect, upload, answer
@@ -51,8 +52,10 @@ CACHE_BREAK = 100000  # tokens of one request not read from cache
 MODEL_ID = re.compile(r"claude-(?:(?:opus|sonnet|haiku|fable)-[0-9]{1,2}(?:-[0-9]{1,2})?|[0-9]{1,2}(?:-[0-9]{1,2})?-(?:opus|"
                       r"sonnet|haiku))(?:-[0-9]{8})?\Z")  # version numbers of 1-2 digits and an optional date
 MAX_MODELS = 8  # distinct model keys in one record; any further model counts as `other`
+META_LIMIT = 64 << 10  # bytes of a subagent meta file read; a bigger one is not read (real ones are under 1 KiB)
 MAX_ENTRIES = 500000  # requests, tool calls, paths and MCP names held in memory; past it the record says truncated
 BASE64 = re.compile(rb'"[A-Za-z0-9+/=]{1000,}"')  # an image or document payload: no characters of context, dropped unparsed
+AGENT_TOOLS = ("Agent", "Task")  # Task: the Agent tool's older name
 TOOL_KIND = {"Read": "read", "NotebookRead": "read", "Bash": "bash", "BashOutput": "bash", "PowerShell": "bash",
              "Grep": "search", "Glob": "search", "LS": "search", "WebFetch": "web", "WebSearch": "web"}
 KINDS = ("tool_read", "tool_bash", "tool_search", "tool_web", "tool_mcp", "tool_other", "user_prompt", "claude_text",
@@ -293,6 +296,11 @@ class Measure:
         self.mcp = self.skills_listed = None  # absent until the transcript names them
         self.times = None  # (first, last) of the main transcript
         self.models = set()
+        # subagent transcripts as [first real model, called Skill, hash of the meta's toolUseId, the meta's isBuiltIn]; the
+        # one being read; Agent call id hash -> named a model. Bounded by the files and by self.tools, so not in entries()
+        self.subs, self.sub, self.calls = [], None, {}
+        # Read paths of the main session: whole session, this turn; most and sum of distinct paths of the past turns
+        self.main_paths, self.turn_paths, self.reads = set(), set(), [0, 0]
         self.steps, self.since = [], 0  # (message id hash, context tokens, input characters before it) of each main request
         self.cut_main, self.cut_subs = 0, 0  # the main transcript was cut; subagent transcripts cut or not read
         self.stopped = False  # the time or the entry cap ran out: no file after this one is read
@@ -300,6 +308,12 @@ class Measure:
     def read(self, path, main, deadline):
         if self.stopped:
             return self.cut(main)
+        self.sub = None
+        if not main:
+            m = meta(path[:-len(".jsonl")] + ".meta.json")
+            call = m.get("toolUseId")
+            self.sub = [None, False, hash(call) if isinstance(call, str) else None, m.get("isBuiltIn")]
+            self.subs.append(self.sub)
         try:
             for raw in lines(path, [READ_LIMIT], deadline):
                 try:
@@ -354,6 +368,8 @@ class Measure:
             self.n["unknown_lines"] += 1
 
     def assistant(self, m, main):
+        if self.sub and self.sub[0] is None and isinstance(m.get("model"), str) and m["model"] != "<synthetic>":
+            self.sub[0] = m["model"]
         for b in map(obj, items(m.get("content"))):
             if b.get("type") == "text":  # thinking is not counted: the transcript keeps no text of it
                 self.add("claude_text", size(b.get("text")), main)
@@ -368,10 +384,18 @@ class Measure:
                     self.tools[hash(tool_id)] = kind
                     if name == "Skill":
                         self.skills.add(hash(tool_id))
+                    if name in AGENT_TOOLS:
+                        model = obj(args).get("model")
+                        self.calls[hash(tool_id)] = isinstance(model, str) and model != ""
+                if name == "Skill" and self.sub:
+                    self.sub[1] = True
                 path = obj(args).get("file_path")
                 if name == "Read" and isinstance(path, str):
                     self.n["rereads"] += hash(path) in self.paths
                     self.paths.add(hash(path))
+                    if main:
+                        self.main_paths.add(hash(path))
+                        self.turn_paths.add(hash(path))
         mid, usage, model = m.get("id"), m.get("usage"), m.get("model")
         if not isinstance(mid, str) or not isinstance(usage, dict) or model == "<synthetic>":
             return  # <synthetic>: a message Claude Code wrote itself, no API call
@@ -411,7 +435,10 @@ class Measure:
                     self.n["skills_loaded"] += 1
                 else:
                     self.add("attachment", n, main)
-        self.n["turns"] += prompt and main
+        if prompt and main:
+            self.n["turns"] += 1
+            self.reads = [max(self.reads[0], len(self.turn_paths)), self.reads[1] + len(self.turn_paths)]
+            self.turn_paths = set()
 
     def attachment(self, a, main):
         kind = a.get("type")
@@ -452,6 +479,21 @@ class Measure:
             m["requests"], m["output_tokens"] = m["requests"] + 1, m["output_tokens"] + r[3]
         if models:  # no request, no attribute, as 0.2.0 then sent no model key
             a["models"] = models
+        agents, keys = {}, set()
+        for model, skill, call, built_in in self.subs:
+            if model is None:
+                continue  # no real assistant line: the subagent made no API call
+            model = model if MODEL_ID.match(model) and (model in keys or len(keys) < MAX_MODELS) else "other"
+            keys.add(model)
+            g = agents.setdefault(model, dict.fromkeys(("calls", "named", "unnamed", "unnamed_custom", "skill", "no_skill"), 0))
+            named = self.calls.get(call)  # None: no meta, no toolUseId, or the call is in no transcript read
+            g["calls"] += 1
+            g["named"] += named is True
+            g["unnamed"] += named is False
+            g["unnamed_custom"] += named is False and built_in is False
+            g["skill" if skill else "no_skill"] += 1
+        if agents:
+            a["agents"] = agents
         # context growth from one main request to the next, less what Claude wrote in between (its output_tokens, thinking
         # included, which the transcript keeps no text of), against the characters that came in: tool results, prompts...
         fit = [0, 0]
@@ -471,6 +513,8 @@ class Measure:
         a["skills_loaded"] = self.n["skills_loaded"]
         a["big_reads"], a["big_bash"], a["big_mcp"] = self.n["big_read"], self.n["big_bash"], self.n["big_mcp"]
         a["rereads"] = self.n["rereads"]
+        turn = len(self.turn_paths)
+        a["reads"] = {"turn_max": max(self.reads[0], turn), "total": self.reads[1] + turn, "session": len(self.main_paths)}
         a["cache_breaks"] = sum(r[2] + r[5] > CACHE_BREAK for r in reqs)
         a["unknown_lines"] = self.n["unknown_lines"]
         if self.cut_main or self.cut_subs:
@@ -480,6 +524,22 @@ class Measure:
         if self.cut_subs:
             a["truncated_subagents"] = self.cut_subs
         return a
+
+
+def meta(path):
+    """A subagent's meta file as a dict; {} when it is missing, a symlink, not a regular file (a FIFO is not waited on), over
+    META_LIMIT bytes or not a JSON object."""
+    try:
+        if os.path.islink(path):
+            return {}
+        with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return {}
+            raw = f.read(META_LIMIT + 1)
+        d = json.loads(raw) if len(raw) <= META_LIMIT else None
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
 
 
 def measure(path, session_id):

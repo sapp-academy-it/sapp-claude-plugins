@@ -1,6 +1,6 @@
 {
   "name": "sapp-session",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Nhắc đặt tên phiên Claude Code; gửi tên phiên và số liệu ngữ cảnh mỗi phiên (chỉ con số, cùng mã phiên) vào telemetry của tổ chức, để xem danh sách phiên, số token và vì sao một phiên tốn token",
   "author": {
     "name": "SAPP IT Department"
