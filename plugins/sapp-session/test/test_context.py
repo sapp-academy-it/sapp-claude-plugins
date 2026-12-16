@@ -24,6 +24,10 @@ FIXTURE = {
     "max_context_tokens": 123863, "first_context_tokens": 40527,
     "models": {"claude-opus-5-5": {"requests": 31, "output_tokens": 31133},
                "claude-haiku-4-5-20251001": {"requests": 2, "output_tokens": 2}},
+    # the subagent's meta (fake, real shape) points at the main transcript's Agent call that names `model: haiku`
+    "agents": {"claude-haiku-4-5-20251001": {"calls": 1, "named": 1, "unnamed": 0, "unnamed_custom": 0, "skill": 0,
+                                             "no_skill": 1}},
+    "reads": {"turn_max": 1, "total": 1, "session": 1},
     "ratio_source": "session_fit", "chars_per_token": 2.2,
     "ctx": {"tool_read": {"chars": 23016, "tokens": 10461}, "tool_bash": {"chars": 61448, "tokens": 27930},
             "tool_search": {"chars": 0, "tokens": 0}, "tool_web": {"chars": 0, "tokens": 0},
@@ -78,7 +82,8 @@ def prompt(text):
     return d
 
 
-def write(folder, lines, session_id=SID, subagents=()):
+def write(folder, lines, session_id=SID, subagents=(), metas=()):
+    """metas[i] is agent-<i>.meta.json: a dict as JSON, a str as is, None for no file."""
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, session_id + ".jsonl")
     with open(path, "w", encoding="utf-8") as f:
@@ -87,6 +92,10 @@ def write(folder, lines, session_id=SID, subagents=()):
         os.makedirs(os.path.join(folder, session_id, "subagents"), exist_ok=True)
         with open(os.path.join(folder, session_id, "subagents", "agent-%d.jsonl" % i), "w", encoding="utf-8") as f:
             f.writelines(json.dumps(x) + "\n" for x in sub)
+    for i, m in enumerate(metas):
+        if m is not None:
+            with open(os.path.join(folder, session_id, "subagents", "agent-%d.meta.json" % i), "w", encoding="utf-8") as f:
+                f.write(m if isinstance(m, str) else json.dumps(m))
     return path
 
 
@@ -174,8 +183,9 @@ class Measure(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         got = session.measure(write(tmp, [prompt("hi")]), SID)
         for key in ("mcp_tools", "mcp_servers", "skills_listed", "max_context_tokens", "first_context_tokens", "duration_s",
-                    "truncated", "truncated_main", "truncated_subagents", "models"):
+                    "truncated", "truncated_main", "truncated_subagents", "models", "agents"):
             self.assertNotIn(key, got)
+        self.assertEqual(got["reads"], {"turn_max": 0, "total": 0, "session": 0})  # read nothing, not "not measured"
         self.assertEqual((got["requests"], got["turns"], got["ratio_source"], got["chars_per_token"]), (0, 1, "fixed_4", 4.0))
 
     def test_compaction_as_claude_code_writes_it(self):
@@ -304,6 +314,7 @@ class Measure(unittest.TestCase):
         with mock.patch.object(session, "MEASURE_SECONDS", -1):
             got = session.measure(os.path.join(TRANSCRIPTS, SID + ".jsonl"), SID)
         self.assertEqual((got["truncated"], got["truncated_main"], got["truncated_subagents"], got["requests"]), (1, 1, 1, 0))
+        self.assertEqual(("agents" in got, got["reads"]), (False, {"turn_max": 0, "total": 0, "session": 0}))
 
     def test_numbers_beyond_int64_are_clamped_in_the_record(self):
         tmp = tempfile.mkdtemp()
@@ -335,8 +346,13 @@ class NoLeak(ContextCase):
                  tool_result("t2", "%s out" % m),
                  tool_use("mcp__%s__%s" % (m, m), {"q": m}, "t3", "m3"), tool_result("t3", [{"type": "text", "text": m}]),
                  skill_call, tool_result("ts", "Launching skill: %s-skill" % m), skill_body]
-        sub = [tool_use("WebFetch", {"url": "https://%s.example" % m}, "u1", "s1"), tool_result("u1", m)]
-        self.transcript = write(folder, lines, subagents=[sub])
+        lines.append(tool_use("Agent", {"description": m, "subagent_type": "%s-agent" % m, "prompt": "/home/%s" % m,
+                                        "model": m}, "ta", "ma"))
+        sub = [tool_use("WebFetch", {"url": "https://%s.example" % m}, "u1", "s1"), tool_result("u1", m),
+               tool_use("Skill", {"skill": "%s-skill" % m}, "u2", "s2")]
+        meta = {"agentType": "%s-agent" % m, "isBuiltIn": False, "model": m, "spawnDepth": 1, "toolUseId": "ta",
+                "description": m}
+        self.transcript = write(folder, lines, subagents=[sub], metas=[meta])
         env = dict(self.env, CLAUDE_PLUGIN_OPTION_LOGS_HEADERS="Authorization=Bearer%20org-token,X-Axiom-Dataset=claude-logs")
         self.run_ctx("Stop", session_title=m, prompt=m, last_assistant_message=m, env=env)
         self.run_ctx("SessionEnd", session_title=m, reason="other", env=env)
@@ -347,6 +363,9 @@ class NoLeak(ContextCase):
         rec = sent_attrs(json.loads(bodies[1]))
         self.assertEqual((rec["mcp_servers"], rec["skills_loaded"], rec["skills_listed"], rec["subagents"], rec["seq"],
                           rec["models"]["other"]["requests"]), (1, 1, 36, 1, 2, 1))
+        self.assertEqual((rec["agents"], rec["reads"]), ({"claude-opus-5-5": {
+            "calls": 1, "named": 1, "unnamed": 0, "unnamed_custom": 0, "skill": 1, "no_skill": 0}},
+            {"turn_max": 1, "total": 1, "session": 1}))
         for body in bodies:
             self.assertNotIn(m.encode(), body.lower())
         written = [os.path.join(r, n) for r, _, names in os.walk(os.path.join(self.tmp, "sessions")) for n in names]
@@ -595,7 +614,105 @@ class Maps(ContextCase):
         with open(os.path.join(SCRIPTS, "..", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
             version = json.load(f)["version"]
         rec = session.record(SID, "t", 0)
-        self.assertEqual((rec["resourceLogs"][0]["scopeLogs"][0]["scope"]["version"], version), ("0.2.1", "0.2.1"))
+        self.assertEqual((rec["resourceLogs"][0]["scopeLogs"][0]["scope"]["version"], version), ("0.3.0", "0.3.0"))
+
+
+def agent_call(tool_id, msg_id, model=None, name="Agent", **kw):
+    args = {"description": "tra cứu", "subagent_type": "general-purpose", "prompt": "tìm tệp"}
+    if model:
+        args["model"] = model
+    return tool_use(name, args, tool_id, msg_id, **kw)
+
+
+def meta(call, built_in=True, model="inherit", depth=1):
+    return {"agentType": "general-purpose" if built_in else "soat-xet", "isBuiltIn": built_in, "model": model,
+            "spawnDepth": depth, "toolUseId": call}
+
+
+class Habits(ContextCase):
+    """agents (how the session's subagents were started) and reads (distinct files read per turn of the main session)."""
+
+    def habits_session(self):
+        side = tool_use("Read", {"file_path": "/tmp/z"}, "r9", "m9")
+        side["isSidechain"] = True
+        main = [prompt("a"),
+                tool_use("Read", {"file_path": "/tmp/x"}, "r1", "m1"), tool_result("r1", "x"),
+                tool_use("Read", {"file_path": "/tmp/y"}, "r2", "m2"), tool_result("r2", "y"),
+                tool_use("Read", {"file_path": "/tmp/x"}, "r3", "m3"), tool_result("r3", "x"), side,
+                agent_call("c1", "m4", model="sonnet"), agent_call("c2", "m5"), agent_call("c4", "m6", name="Task"),
+                prompt("b"),
+                tool_use("Read", {"file_path": "/tmp/x"}, "r4", "m7"), tool_result("r4", "x")]
+        subs = [  # file order: the nested subagent comes before the transcript that holds its call
+            [prompt("n"), tool_use("Bash", {}, "n1", "s0", model="claude-haiku-4-5-20251001")],
+            [tool_use("Bash", {}, "u0", "s1a", model="<synthetic>"), agent_call("c5", "s1b", model="haiku"),
+             tool_use("Read", {"file_path": "/tmp/w"}, "u2", "s1c")],
+            [tool_use("Skill", {"skill": "ky-nang"}, "k1", "s2", model="claude-sonnet-5-5")],
+            [tool_use("Bash", {}, "v1", "s3")],
+            [tool_use("Bash", {}, "w1", "s4", model="claude-sonnet-5-5")],
+            [prompt("only")]]
+        metas = [meta("c5", depth=2, model="haiku"), meta("c2", built_in=False), meta("c1", model="sonnet"), None,
+                 meta("c4"), meta("c6")]
+        return write(os.path.join(self.tmp, "t"), main, subagents=subs, metas=metas)
+
+    def test_the_posted_agents_and_reads(self):
+        self.transcript = self.habits_session()
+        self.run_ctx()
+        attrs = self.sent()[0]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"]
+        self.assertEqual([a for a in attrs if a["key"] == "reads"], [{"key": "reads", "value": {"kvlistValue": {"values": [
+            {"key": "turn_max", "value": {"intValue": "2"}}, {"key": "total", "value": {"intValue": "3"}},
+            {"key": "session", "value": {"intValue": "2"}}]}}}])
+        agents = [a for a in attrs if a["key"] == "agents"]
+        self.assertEqual([m["key"] for m in agents[0]["value"]["kvlistValue"]["values"]],
+                         ["claude-haiku-4-5-20251001", "claude-opus-5-5", "claude-sonnet-5-5"])
+        rec = self.records()[0]
+        self.assertEqual(rec["agents"], {
+            # nested: its call is in another subagent's transcript, read after it
+            "claude-haiku-4-5-20251001": {"calls": 1, "named": 1, "unnamed": 0, "unnamed_custom": 0, "skill": 0, "no_skill": 1},
+            # custom agent called with no model (first line <synthetic>), and one with no meta file: calls only
+            "claude-opus-5-5": {"calls": 2, "named": 0, "unnamed": 1, "unnamed_custom": 1, "skill": 0, "no_skill": 2},
+            # built-in with a model and a Skill call, and a built-in Task call with no model
+            "claude-sonnet-5-5": {"calls": 2, "named": 1, "unnamed": 1, "unnamed_custom": 0, "skill": 1, "no_skill": 1}})
+        self.assertEqual((rec["subagents"], rec["rereads"]), (6, 2))
+
+    def test_hostile_meta_files_count_the_call_only(self):
+        tmp = os.path.join(self.tmp, "t")
+        good = os.path.join(self.tmp, "good.json")
+        with open(good, "w") as f:
+            json.dump(meta("c1"), f)
+        metas = [None, None, None, json.dumps(dict(meta("c1"), pad="p" * (64 << 10))), "{broken", "[1]",
+                 {"toolUseId": ["c1"]}, {"toolUseId": "c2", "isBuiltIn": "false"}, "[" * 60000]
+        subs = [[tool_use("Bash", {}, "b%d" % i, "s%d" % i)] for i in range(len(metas))]
+        path = write(tmp, [agent_call("c1", "m1", model="opus"), agent_call("c2", "m2")], subagents=subs, metas=metas)
+        folder = os.path.join(tmp, SID, "subagents")
+        os.symlink(good, os.path.join(folder, "agent-0.meta.json"))
+        os.mkfifo(os.path.join(folder, "agent-1.meta.json"))  # nobody writes it: opening it to read would wait for ever
+        os.mkdir(os.path.join(folder, "agent-2.meta.json"))
+        start = time.time()
+        got = session.measure(path, SID)
+        self.assertLess(time.time() - start, 2)
+        self.assertEqual(got["agents"], {"claude-opus-5-5": {"calls": 9, "named": 0, "unnamed": 1, "unnamed_custom": 0,
+                                                             "skill": 0, "no_skill": 9}})
+
+    def test_odd_and_too_many_subagent_models_are_other(self):
+        subs = [[tool_use("Bash", {}, "b%d" % i, "s%d" % i, model="claude-opus-%d" % i)] for i in range(10)]
+        subs.append([tool_use("Bash", {}, "bx", "sx", model="claude-%s" % MARK)])
+        got = session.measure(write(os.path.join(self.tmp, "t"), [prompt("a")], subagents=subs), SID)
+        # files sort agent-0, agent-1, agent-10 (the odd id), agent-2...: `other` takes one of the 8 places, as in `models`
+        self.assertEqual((len(got["agents"]), got["agents"]["other"]["calls"]), (8, 4))
+        self.assertEqual(sum(g["calls"] for g in got["agents"].values()), 11)
+
+    def test_five_hundred_subagents_with_meta_files(self):
+        n = 500
+        main = [agent_call("c%d" % i, "m%d" % i, model="haiku" if i % 2 else None) for i in range(n)]
+        subs = [[prompt("p"), tool_use("Bash", {}, "b%d" % i, "s%d" % i, model="claude-haiku-4-5-20251001")]
+                for i in range(n)]
+        path = write(os.path.join(self.tmp, "t"), main, subagents=subs, metas=[meta("c%d" % i) for i in range(n)])
+        start = time.time()
+        got = session.measure(path, SID)
+        print("\n%d subagents with meta files: %.2f s" % (n, time.time() - start))
+        self.assertLess(time.time() - start, 5)
+        self.assertEqual(got["agents"]["claude-haiku-4-5-20251001"],
+                         {"calls": 500, "named": 250, "unnamed": 250, "unnamed_custom": 0, "skill": 0, "no_skill": 500})
 
 
 class DryRun(ContextCase):

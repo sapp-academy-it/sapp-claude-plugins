@@ -215,7 +215,7 @@ class Send(Case):
     def expected(self, title, now_ns):
         return {"resourceLogs": [{
             "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "sapp-session"}}]},
-            "scopeLogs": [{"scope": {"name": "sapp-session", "version": "0.2.1"}, "logRecords": [{
+            "scopeLogs": [{"scope": {"name": "sapp-session", "version": "0.3.0"}, "logRecords": [{
                 "timeUnixNano": now_ns, "observedTimeUnixNano": now_ns, "severityNumber": 9, "severityText": "INFO",
                 "body": {"stringValue": "sapp.session_title"},
                 "attributes": [{"key": "event.name", "value": {"stringValue": "sapp.session_title"}},
