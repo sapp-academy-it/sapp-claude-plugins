@@ -296,7 +296,7 @@ class Measure:
         self.mcp = self.skills_listed = None  # absent until the transcript names them
         self.times = None  # (first, last) of the main transcript
         self.models = set()
-        # subagent transcripts as [first real model, called Skill, hash of the meta's toolUseId, the meta's isBuiltIn]; the
+        # subagent transcripts as [first real model, called Skill, hash of the meta's toolUseId, meta says custom]; the
         # one being read; Agent call id hash -> named a model. Bounded by the files and by self.tools, so not in entries()
         self.subs, self.sub, self.calls = [], None, {}
         # Read paths of the main session: whole session, this turn; most and sum of distinct paths of the past turns
@@ -312,7 +312,7 @@ class Measure:
         if not main:
             m = meta(path[:-len(".jsonl")] + ".meta.json")
             call = m.get("toolUseId")
-            self.sub = [None, False, hash(call) if isinstance(call, str) else None, m.get("isBuiltIn")]
+            self.sub = [None, False, hash(call) if isinstance(call, str) else None, m.get("isBuiltIn") is False]
             self.subs.append(self.sub)
         try:
             for raw in lines(path, [READ_LIMIT], deadline):
@@ -480,7 +480,7 @@ class Measure:
         if models:  # no request, no attribute, as 0.2.0 then sent no model key
             a["models"] = models
         agents, keys = {}, set()
-        for model, skill, call, built_in in self.subs:
+        for model, skill, call, custom in self.subs:
             if model is None:
                 continue  # no real assistant line: the subagent made no API call
             model = model if MODEL_ID.match(model) and (model in keys or len(keys) < MAX_MODELS) else "other"
@@ -490,7 +490,7 @@ class Measure:
             g["calls"] += 1
             g["named"] += named is True
             g["unnamed"] += named is False
-            g["unnamed_custom"] += named is False and built_in is False
+            g["unnamed_custom"] += named is False and custom
             g["skill" if skill else "no_skill"] += 1
         if agents:
             a["agents"] = agents
