@@ -1,5 +1,6 @@
 ---
 issue: 35
+spec: kb/specs/2026-12-16-sc-session-habits.md
 description: "sapp-session 0.3.0: đo cách phiên dùng subagent và số file đọc mỗi lượt (chỉ con số và tên model)"
 type: task
 focus: P1
