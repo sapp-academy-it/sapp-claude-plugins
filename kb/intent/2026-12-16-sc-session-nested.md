@@ -1,5 +1,6 @@
 ---
 issue: 32
+spec: kb/specs/2026-12-16-sc-session-nested.md
 description: "sapp-session 0.2.1: gửi số liệu ngữ cảnh dạng lồng nhau (ctx, models) để rơi vào map field của Axiom"
 type: task
 focus: P1
