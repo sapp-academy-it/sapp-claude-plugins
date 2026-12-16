@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 
 EVENT = "sapp.session_title"
-VERSION = "0.1.0"
+VERSION = "0.2.1"  # equal to .claude-plugin/plugin.json, a test holds them together
 MAX_TITLE = 120
 TIMEOUT = 2  # seconds per network step; the send hook runs in the background
 DEADLINE = 3  # seconds for the whole request: DNS, connect, upload, answer
@@ -107,13 +107,19 @@ def record(session_id, title, now_ns):
 
 def otlp(event, attributes, now_ns):
     """One OTLP/HTTP JSON ExportLogsServiceRequest (opentelemetry-proto docs/specification.md, examples/logs.json); int values
-    are intValue as a decimal string, floats doubleValue."""
-    def attr(key, value):
-        if isinstance(value, float):
-            return {"key": key, "value": {"doubleValue": value}}
-        if isinstance(value, int):
-            return {"key": key, "value": {"intValue": str(min(value, INT64_MAX))}}  # a hostile sum must stay an int64
-        return {"key": key, "value": {"stringValue": value}}
+    are intValue as a decimal string, floats doubleValue, dicts kvlistValue (AnyValue / KeyValueList), so Axiom can keep them
+    in one map field instead of a field per key."""
+    def value(v):
+        if isinstance(v, dict):
+            return {"kvlistValue": {"values": [attr(k, x) for k, x in v.items()]}}
+        if isinstance(v, float):
+            return {"doubleValue": v}
+        if isinstance(v, int):
+            return {"intValue": str(min(v, INT64_MAX))}  # a hostile sum must stay an int64
+        return {"stringValue": v}
+
+    def attr(key, v):
+        return {"key": key, "value": value(v)}
     return {"resourceLogs": [{
         "resource": {"attributes": [attr("service.name", "sapp-session")]},
         "scopeLogs": [{
@@ -440,9 +446,12 @@ class Measure:
         main_ctx = [r[2] + r[4] + r[5] for r in reqs if r[1]]
         if main_ctx:
             a["max_context_tokens"], a["first_context_tokens"] = max(main_ctx), main_ctx[0]
+        models = {}
         for r in reqs:
-            for key, n in (("requests", 1), ("output_tokens", r[3])):
-                a["model.%s.%s" % (r[0], key)] = a.get("model.%s.%s" % (r[0], key), 0) + n
+            m = models.setdefault(r[0], {"requests": 0, "output_tokens": 0})
+            m["requests"], m["output_tokens"] = m["requests"] + 1, m["output_tokens"] + r[3]
+        if models:  # no request, no attribute, as 0.2.0 then sent no model key
+            a["models"] = models
         # context growth from one main request to the next, less what Claude wrote in between (its output_tokens, thinking
         # included, which the transcript keeps no text of), against the characters that came in: tool results, prompts...
         fit = [0, 0]
@@ -454,8 +463,7 @@ class Measure:
         a["ratio_source"] = "session_fit" if 1.5 <= ratio <= 6 else "fixed_4"
         ratio = round(ratio, 1) if 1.5 <= ratio <= 6 else 4.0
         a["chars_per_token"] = ratio
-        for kind, n in self.chars.items():
-            a["ctx.%s.chars" % kind], a["ctx.%s.tokens" % kind] = n, int(n / ratio)
+        a["ctx"] = {kind: {"chars": n, "tokens": int(n / ratio)} for kind, n in self.chars.items()}
         if self.mcp is not None:
             a["mcp_tools"], a["mcp_servers"] = len(self.mcp), len({server for server, _ in self.mcp})
         if self.skills_listed is not None:

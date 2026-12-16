@@ -23,8 +23,8 @@ Telemetry của Claude Code cho biết mỗi yêu cầu tốn bao nhiêu token, 
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` | tổng token theo `usage` của từng yêu cầu, cả subagent |
 | `max_context_tokens` | ngữ cảnh lớn nhất của một yêu cầu (input + đọc cache + ghi cache), phiên chính |
 | `first_context_tokens` | ngữ cảnh của yêu cầu đầu tiên: gần bằng system prompt, công cụ, bộ nhớ trước khi làm gì |
-| `model.<mã mô hình>.requests`, `model.<mã mô hình>.output_tokens` | theo mô hình; chỉ mã dạng `claude-` + họ mô hình (`opus`, `sonnet`, `haiku`, `fable`) + số phiên bản 1–2 chữ số và ngày 8 chữ số tuỳ chọn (ví dụ `claude-opus-5-5`, `claude-3-5-sonnet-20241022`) được giữ, tối đa 8 mã mỗi bản ghi (cộng `other`); mã khác (bí danh của gateway, mã Bedrock hay Vertex) gộp vào `other` |
-| `ctx.<loại>.chars`, `ctx.<loại>.tokens` | ước tính cái đã vào ngữ cảnh, theo loại (dưới đây) |
+| `models` | một map: `<mã mô hình>` → `requests`, `output_tokens`; mã mô hình là một khoá nguyên vẹn, không bị tách ở dấu chấm hay gạch ngang; vắng khi phiên chưa có yêu cầu nào; chỉ mã dạng `claude-` + họ mô hình (`opus`, `sonnet`, `haiku`, `fable`) + số phiên bản 1–2 chữ số và ngày 8 chữ số tuỳ chọn (ví dụ `claude-opus-5-5`, `claude-3-5-sonnet-20241022`) được giữ, tối đa 8 mã mỗi bản ghi (cộng `other`); mã khác (bí danh của gateway, mã Bedrock hay Vertex) gộp vào `other` |
+| `ctx` | một map: `<loại>` → `chars`, `tokens`, ước tính cái đã vào ngữ cảnh, theo loại (dưới đây); luôn đủ 11 loại |
 | `ratio_source`, `chars_per_token` | cách đổi ký tự ra token: `session_fit` khi tỉ lệ khớp được từ chính phiên (độ tăng ngữ cảnh giữa hai yêu cầu, trừ phần Claude viết, so với số ký tự đi vào; cần ít nhất 10.000 token và tỉ lệ trong 1,5–6), không thì `fixed_4` (4 ký tự một token) |
 | `mcp_servers`, `mcp_tools` | số máy chủ và công cụ MCP được liệt kê (danh sách công cụ hoãn nạp) hoặc đã dùng trong phiên; vắng khi phiên không nêu tên MCP nào |
 | `skills_listed`, `skills_loaded` | số skill được liệt kê; số lần nạp skill |
@@ -38,11 +38,13 @@ Telemetry của Claude Code cho biết mỗi yêu cầu tốn bao nhiêu token, 
 | `truncated_main` | `1` khi transcript phiên chính bị cắt |
 | `truncated_subagents` | số transcript subagent bị cắt hoặc không được đọc |
 
-Các loại của `ctx.<loại>`: `tool_read` (Read), `tool_bash` (Bash, PowerShell), `tool_search` (Grep, Glob, LS), `tool_web` (WebFetch, WebSearch), `tool_mcp` (công cụ MCP), `tool_other` (công cụ khác, cả kết quả subagent và skill), `user_prompt` (câu người dùng gõ), `claude_text` (chữ Claude viết và đầu vào các lời gọi công cụ; không tính thinking, transcript không giữ chữ của nó), `attachment` (phụ lục và nhắc hệ thống Claude Code chèn vào), `skill` (thân skill đã nạp), `compact_summary` (tóm tắt khi nén). Ảnh và tài liệu (dữ liệu base64) không được tính. Một khoá không đo được thì vắng mặt, không phải số 0.
+Các loại trong `ctx`: `tool_read` (Read), `tool_bash` (Bash, PowerShell), `tool_search` (Grep, Glob, LS), `tool_web` (WebFetch, WebSearch), `tool_mcp` (công cụ MCP), `tool_other` (công cụ khác, cả kết quả subagent và skill), `user_prompt` (câu người dùng gõ), `claude_text` (chữ Claude viết và đầu vào các lời gọi công cụ; không tính thinking, transcript không giữ chữ của nó), `attachment` (phụ lục và nhắc hệ thống Claude Code chèn vào), `skill` (thân skill đã nạp), `compact_summary` (tóm tắt khi nén). Ảnh và tài liệu (dữ liệu base64) không được tính. Một khoá không đo được thì vắng mặt, không phải số 0.
 
-Giới hạn của số liệu: các con số ký tự là ước tính từ transcript, không phải số token thật. Dòng nén ngữ cảnh (`compactions`, `ctx.compact_summary.*`) và tên MCP (`mcp_servers`, `mcp_tools`, đọc từ danh sách công cụ hoãn nạp và từ lời gọi công cụ, tên dạng `mcp__<máy chủ>__<công cụ>`) đọc theo hình Claude Code ghi nhưng chưa đo trên transcript thật. Công cụ MCP nạp sẵn mà không được gọi thì không xuất hiện trong transcript, nên không được đếm. `turns` đếm mọi dòng chữ không phải meta của người dùng, nên có thể tính cả dòng đánh dấu ngắt lượt.
+Giới hạn của số liệu: các con số ký tự là ước tính từ transcript, không phải số token thật. Dòng nén ngữ cảnh (`compactions`, `ctx` → `compact_summary`) và tên MCP (`mcp_servers`, `mcp_tools`, đọc từ danh sách công cụ hoãn nạp và từ lời gọi công cụ, tên dạng `mcp__<máy chủ>__<công cụ>`) đọc theo hình Claude Code ghi nhưng chưa đo trên transcript thật. Công cụ MCP nạp sẵn mà không được gọi thì không xuất hiện trong transcript, nên không được đếm. `turns` đếm mọi dòng chữ không phải meta của người dùng, nên có thể tính cả dòng đánh dấu ngắt lượt.
 
-**Xem trước bản ghi.** Lệnh sau, chạy từ gốc kho, in đúng các thuộc tính mà một phiên kết thúc sẽ gửi cho transcript đó, không gửi gì và không ghi gì:
+`ctx` và `models` được gửi dưới dạng `kvlistValue` lồng nhau của OTLP, để Axiom xếp chúng vào hai map field `attributes.ctx` và `attributes.models` thay vì thêm một field cho mỗi khoá.
+
+**Xem trước bản ghi.** Lệnh sau, chạy từ gốc kho, in đúng các thuộc tính mà một phiên kết thúc sẽ gửi cho transcript đó (`ctx` và `models` là object JSON lồng nhau), không gửi gì và không ghi gì:
 
 ```sh
 python3 plugins/sapp-session/scripts/session.py dry-run ~/.claude/projects/<thư mục dự án>/<mã phiên>.jsonl
